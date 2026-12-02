@@ -27,7 +27,7 @@ cc="${CC:-cc}"
 command -v "$cc" >/dev/null || cc=clang
 command -v "$cc" >/dev/null || { echo "no C compiler found; set CC" >&2; exit 1; }
 
-cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSWIFT_JPEG_BUILD_C_ABI=ON
 cmake --build "$build"
 
 status=0
