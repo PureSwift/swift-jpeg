@@ -191,7 +191,8 @@ TurboJPEG can load this instead without being recompiled. The engine is
 deliberately kept ignorant that a C API exists; the boundary will be a separate
 target that depends on it.
 
-`cmake --build` produces `libturbojpeg.so.0`: correct soname, all eight
+Configured with `-DSWIFT_JPEG_BUILD_C_ABI=ON`, `cmake --build` produces
+`libturbojpeg.so.0`: correct soname, all eight
 `TURBOJPEG_*` version nodes, exactly the 81 published symbols, and no Swift
 symbols leaked past the version script.
 
