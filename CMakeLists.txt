@@ -1,4 +1,4 @@
-# Builds the installable artifact.
+# With SWIFT_JPEG_BUILD_C_ABI, builds the installable artifact.
 #
 # SwiftPM drives development, the Swift library and the tests, but it cannot set
 # a soname, an install name, or an export list — and those are exactly what make
@@ -27,6 +27,20 @@ include(GNUInstallDirs)
 
 option(SWIFT_JPEG_STATIC_STDLIB
     "Link the Swift runtime statically, so the library needs no toolchain at run time" OFF)
+
+# -- the Swift library, for a system image -----------------------------------
+#
+# By default this builds the JPEG Swift library, shared, in the compiler's
+# resource directory, for a system image (Buildroot and the like) whose
+# programs link it like the system's own. SWIFT_JPEG_BUILD_C_ABI builds
+# libturbojpeg instead, as the rest of this file does.
+
+option(SWIFT_JPEG_BUILD_C_ABI
+    "Build libturbojpeg, the TurboJPEG C ABI, rather than the Swift library" OFF)
+if(NOT SWIFT_JPEG_BUILD_C_ABI)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/SwiftJPEGLibrary.cmake)
+    return()
+endif()
 
 # The ABI being replaced. This is libjpeg-turbo's number, not this project's:
 # clients bind against it, so it is part of the contract rather than a version
