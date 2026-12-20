@@ -65,6 +65,7 @@ extension JPEG.Data {
         ///     block padding — so the row stride is `size.x`, which is
         ///     usually a little wider than the component resolution the
         ///     layout reports.
+        @available(macOS 26.0, iOS 26.0, macCatalyst 26.0, tvOS 26.0, watchOS 26.0, visionOS 26.0, *)
         public func withSamples<T, E>(
             _ body: (Span<UInt16>) throws(E) -> T
         ) throws(E) -> T where E: Error {
@@ -77,6 +78,7 @@ extension JPEG.Data {
         /// is about to be encoded. The subscript's setter drops writes
         /// outside the plane; a `MutableSpan` traps on them instead, which
         /// is the better failure for code that computes its indices.
+        @available(macOS 26.0, iOS 26.0, macCatalyst 26.0, tvOS 26.0, watchOS 26.0, visionOS 26.0, *)
         public mutating func withMutableSamples<T, E>(
             _ body: (inout MutableSpan<UInt16>) throws(E) -> T
         ) throws(E) -> T where E: Error {
