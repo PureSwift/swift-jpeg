@@ -195,7 +195,7 @@ struct DecodeTests {
         let midpoint: UInt16 = 128
         for plane: Int in planar.planes.indices {
             var count: Int = 0
-            planar.planes[plane].withSamples { samples in
+            planar.planes[plane].withUnsafeSamples { samples in
                 for i: Int in samples.indices where samples[i] != midpoint {
                     count += 1
                 }
@@ -207,7 +207,7 @@ struct DecodeTests {
         let small: JPEG.Data.Planar<JPEG.Common> = stripped.decomposed(scale: 3)
         for plane: Int in small.planes.indices {
             var count: Int = 0
-            small.planes[plane].withSamples { samples in
+            small.planes[plane].withUnsafeSamples { samples in
                 for i: Int in samples.indices where samples[i] != midpoint {
                     count += 1
                 }
