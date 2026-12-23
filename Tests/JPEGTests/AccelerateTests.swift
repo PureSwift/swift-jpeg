@@ -419,6 +419,145 @@ struct AccelerateTests {
         #expect(portable == accelerated)
     }
 
+    /// The fused transform-and-quantize must produce exactly the levels the
+    /// two separate steps do.
+    ///
+    /// Held to bit equality because both halves are: the transform is the
+    /// same factorization, and the quantizer is the same reciprocal multiply
+    /// with the tables narrowed to 32 bits. A lane computed differently —
+    /// the odd lanes go through a second multiply and a blend — would not be
+    /// a rounding difference, it would be a wrong coefficient.
+    ///
+    /// The blocks are read out of the middle of a wider buffer at a stride
+    /// that is not eight, because that is how the engine calls it and a
+    /// kernel that assumed contiguous rows would pass on a packed block. The
+    /// tables run from the smallest factor that narrows, 2, to the largest a
+    /// table can hold, and the samples across the whole range at both
+    /// precisions the transform codes.
+    @Test("fused transform and quantize matches")
+    func fusedQuantize() throws {
+        var generator: Generator = .init(seed: 0x9A77)
+        var blocks: Int = 0
+        var mismatches: Int = 0
+
+        try Self.accelerated { _ in
+            guard let fused: JPEG.Kernel.ForwardTransformQuantize =
+                JPEG.Kernel.forwardTransformQuantize
+            else {
+                // No fused kernel on this machine; the engine takes the two
+                // step path and there is nothing to compare against.
+                return
+            }
+            let transform: JPEG.Kernel.ForwardTransform = JPEG.Kernel.forwardTransform
+
+            let stride: Int = 13
+            for round: Int in 0 ..< 4096 {
+                let precision: Int = round % 3 == 2 ? 12 : 8
+                let ceiling: UInt64 = 1 << UInt64(precision)
+
+                var factors: [UInt16] = .init(repeating: 0, count: 64)
+                for z: Int in 0 ..< 64 {
+                    switch round % 4 {
+                    case 0:     factors[z] = .init(generator.next() % 254 + 2)
+                    case 1:     factors[z] = 2
+                    case 2:     factors[z] = .init(generator.next() % 65534 + 2)
+                    default:    factors[z] = .max
+                    }
+                }
+                let table: JPEG.Table.Quantization = .init(
+                    factors: factors, target: 0, precision: .uint16
+                )
+                // A table this large may be one the reciprocal form declines,
+                // in which case the engine would not have called the kernel.
+                guard
+                let reciprocal: JPEG.Table.Quantization.Reciprocal =
+                    table.reciprocal(precision: precision),
+                let narrowed: (multipliers: [UInt32], addends: [UInt32]) =
+                    reciprocal.narrowed
+                else {
+                    continue
+                }
+
+                var plane: [UInt16] = .init(repeating: 0, count: stride * 8 + 5)
+                var block: [UInt16] = .init(repeating: 0, count: 64)
+                for y: Int in 0 ..< 8 {
+                    for x: Int in 0 ..< 8 {
+                        let sample: UInt16
+                        switch round % 5 {
+                        // Flat extremes and a checkerboard are what reach the
+                        // largest coefficients; noise reaches everything else.
+                        case 0:     sample = .init(ceiling - 1)
+                        case 1:     sample = (x ^ y) & 1 == 0 ? 0 : .init(ceiling - 1)
+                        default:    sample = .init(generator.next() % ceiling)
+                        }
+                        plane[3 + y * stride + x] = sample
+                        block[y * 8 + x] = sample
+                    }
+                }
+
+                var fast: [Int16] = .init(repeating: 0, count: 64)
+                plane.withUnsafeBufferPointer { plane in
+                    fused(
+                        plane.baseAddress! + 3, stride, .init(precision),
+                        narrowed.multipliers, narrowed.addends, &fast
+                    )
+                }
+
+                var coefficients: [Int32] = .init(repeating: 0, count: 64)
+                transform(block, .init(precision), &coefficients)
+                var slow: [Int16] = .init(repeating: 0, count: 64)
+                coefficients.withUnsafeBufferPointer { coefficients in
+                    slow.withUnsafeMutableBufferPointer { levels in
+                        JPEG.FDCT.quantize(coefficients, by: reciprocal, into: levels)
+                    }
+                }
+
+                blocks += 1
+                if fast != slow {
+                    mismatches += 1
+                }
+            }
+
+            #expect(blocks > 2048, "too few tables narrowed to say anything")
+        }
+        #expect(mismatches == 0, "\(mismatches) of \(blocks) blocks differ")
+    }
+
+    /// A whole image must encode to the same bytes either way.
+    ///
+    /// The wiring twin of the block test above: that the fused kernel is
+    /// handed the right block of the right plane with the right table, for
+    /// every block including the padded ones at the edges. Quality 100 is in
+    /// the list because its tables are full of ones, which do not narrow —
+    /// so it is the case where the engine has to decline the kernel, plane by
+    /// plane, and take its own path.
+    @Test("whole image encodes identically", arguments: [35, 85, 100])
+    func encodes(_ quality: Int) throws {
+        var generator: Generator = .init(seed: 0xE1C0DE)
+        let (width, height): (Int, Int) = (133, 101)
+        var pixels: [UInt8] = []
+        for y: Int in 0 ..< height {
+            for x: Int in 0 ..< width {
+                // Structure with noise over it, so the quantizer sees large
+                // coefficients and small ones.
+                let noise: Int = .init(generator.next() >> 59)
+                pixels.append(.init(truncatingIfNeeded: x * 2 + noise))
+                pixels.append(.init(truncatingIfNeeded: y * 2 + noise))
+                pixels.append(.init(truncatingIfNeeded: (x ^ y) * 3 + noise))
+            }
+        }
+        let image: JPEG.Image = .init(width: width, height: height, format: .rgb, pixels: pixels)
+
+        for subsampling: JPEG.Subsampling in [.s444, .s420, .gray] {
+            let options: JPEG.EncodeOptions = .init(quality: quality, subsampling: subsampling)
+            let portable: [UInt8] = try JPEG.encode(image, options: options)
+            let accelerated: [UInt8] = try Self.accelerated { _ in
+                try JPEG.encode(image, options: options)
+            }
+            #expect(portable == accelerated, "\(subsampling)")
+        }
+    }
+
     /// The upsampling kernel must reproduce the engine's inline loop exactly.
     ///
     /// The whole-image test above covers it at one size; this sweeps sizes so
