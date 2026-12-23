@@ -168,6 +168,96 @@ extension JPEG.BitstreamWriter {
         self.drain()
     }
 
+    /// The writer's state held in locals for the length of one block.
+    ///
+    /// Writing through the writer itself keeps its accumulator and its bit
+    /// count in memory: the writer is reached through a pointer, and every
+    /// byte it emits is an append to an array, which the compiler has to
+    /// assume might move anything. So each write loads both fields, and
+    /// stores them, and the next write waits on those stores.
+    ///
+    /// A block's worth of writes go through one of these instead. Its three
+    /// fields are locals the optimizer can keep in registers, and its bytes
+    /// go into a scratch buffer through a pointer — four at a time as one
+    /// store when none of them needs stuffing. ``withSink(_:)`` copies the
+    /// state in before the block and out after it.
+    struct Sink {
+        var accumulator: UInt64
+        var count: Int
+        var cursor: UnsafeMutablePointer<UInt8>
+
+        /// The most a single block can write, in bytes.
+        ///
+        /// A DC code and amplitude are at most 31 bits, and so is each of the
+        /// 63 AC coefficients; at most three runs of sixteen zeros and one
+        /// end of block are 16 bits each. That is 2048 bits, on top of the 31
+        /// that can be waiting when the block starts — 260 bytes, or 520 if
+        /// every one of them were `0xFF` and needed a zero stuffed after it.
+        static var capacity: Int { 528 }
+
+        /// Appends the low `count` bits of `value`, which must have no others
+        /// set. At most 32, with fewer than 32 already waiting.
+        @inline(__always)
+        mutating func write(_ value: UInt32, count: Int) {
+            // Masking shifts: both amounts are known to be under 64, and
+            // saying so spares the compare and select a checked shift carries.
+            self.accumulator = self.accumulator &<< UInt64(count) | .init(value)
+            self.count += count
+            // One test and not a loop. Fewer than 32 bits were waiting and at
+            // most 32 arrived, so one word out leaves fewer than 32 again.
+            guard self.count >= 32 else {
+                return
+            }
+            self.count -= 32
+            let word: UInt32 = .init(
+                truncatingIfNeeded: self.accumulator &>> UInt64(self.count)
+            )
+            // The same stuffing test `drain()` makes, for the same reason.
+            if (~word &- 0x0101_0101) & word & 0x8080_8080 == 0 {
+                UnsafeMutableRawPointer(self.cursor)
+                    .storeBytes(of: word.bigEndian, as: UInt32.self)
+                self.cursor += 4
+            } else {
+                for shift: UInt32 in [24, 16, 8, 0] as [UInt32] {
+                    let byte: UInt8 = .init(truncatingIfNeeded: word &>> shift)
+                    self.cursor.pointee = byte
+                    self.cursor += 1
+                    if byte == 0xFF {
+                        self.cursor.pointee = 0x00
+                        self.cursor += 1
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs `body` on a sink holding this writer's state, then takes back
+    /// what it wrote.
+    ///
+    /// For exactly one block: the scratch buffer is sized for one and nothing
+    /// checks that `body` stays inside it.
+    @inline(__always)
+    mutating func withSink<E>(
+        _ body: (inout Sink) throws(E) -> Void
+    ) throws(E) where E: Error {
+        try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: Sink.capacity) {
+            (scratch: UnsafeMutableBufferPointer<UInt8>) throws(E) in
+            let base: UnsafeMutablePointer<UInt8> = scratch.baseAddress!
+            var sink: Sink = .init(
+                accumulator: self.accumulator, count: self.count, cursor: base
+            )
+            try body(&sink)
+            self.accumulator = sink.accumulator
+            self.count = sink.count
+            // A buffer pointer takes the contiguous path through
+            // `append(contentsOf:)`, which is a capacity check and a copy —
+            // not the generic sequence path the note on `drain()` warns of.
+            self.bytes.append(
+                contentsOf: UnsafeBufferPointer(start: base, count: sink.cursor - base)
+            )
+        }
+    }
+
     /// Pads to a byte boundary with one bits and returns the finished data.
     ///
     /// One bits, not zeros. T.81 §F.1.2.3 specifies the padding that way so
