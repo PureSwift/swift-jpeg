@@ -118,6 +118,76 @@ extension Instance {
         return nil
     }
 
+    /// Decodes an 8-bit image straight into the caller's buffer through the
+    /// engine's own pixel writer, if it is one that writer covers.
+    ///
+    /// The loop in `tj3Decompress8` converts a pixel at a time from an
+    /// interleaved image. The engine's writer goes from the planes with
+    /// vector kernels, and is where further work on decoding speed lands, so
+    /// the common case is handed to it whole.
+    ///
+    /// Left to the older route: lossless files; images that are neither
+    /// gray nor YCbCr; precisions other than eight; a cropping region; and a
+    /// frame whose height arrives after the scan.
+    ///
+    /// -   Returns: Whether it decoded the image. False means nothing was
+    ///     written and the caller should take the other route.
+    func decodeDirectly(
+        _ jpegBuf: UnsafePointer<UInt8>,
+        _ jpegSize: Int,
+        _ dstBuf: UnsafeMutablePointer<UInt8>,
+        _ pitch: Int32,
+        _ format: PixelFormat
+    ) throws -> Bool {
+        guard self.croppingRegion == nil else {
+            return false
+        }
+        let bytes: [UInt8] = .init(UnsafeBufferPointer(start: jpegBuf, count: jpegSize))
+        let info: JPEG.Info = try JPEG.inspect(bytes)
+        if case .lossless = info.process {
+            return false
+        }
+        guard info.precision == 8, info.height > 0 else {
+            return false
+        }
+        // Gray and YCbCr only. The older route reads an image stored as RGB,
+        // or one with a component count it has no name for, in its own way,
+        // and this is not the place to change what those decode to.
+        switch try JPEG.Layout<JPEG.Common>(frame: info.frame).format {
+        case .y, .ycc:
+            break
+        default:
+            return false
+        }
+
+        // The same bookkeeping the header call does, so the parameters read
+        // the same whichever of the two a caller made last.
+        try self.decodeHeader(jpegBuf, jpegSize)
+
+        let scale: Int = 8 * self.scalingFactor.numerator / self.scalingFactor.denominator
+        let size: (width: Int, height: Int) = info.size(scale: scale)
+        let stride: Int = pitch == 0 ? size.width * format.size : .init(pitch)
+        guard stride >= size.width * format.size else {
+            throw Failure.message("pitch \(pitch) is smaller than one row")
+        }
+
+        // Bottom-up is the same rows at a negative stride from the last one.
+        let flip: Bool = self.parameter(TJPARAM_BOTTOMUP) != 0
+        try JPEG.decode(
+            bytes,
+            as: format.isGray
+                ? .gray
+                : .init(
+                    size: format.size, red: format.red, green: format.green,
+                    blue: format.blue, alpha: format.alpha
+                ),
+            scale: scale,
+            rows: flip ? dstBuf + (size.height - 1) * stride : dstBuf,
+            stride: flip ? -stride : stride
+        )
+        return true
+    }
+
     /// Decodes a JPEG and records what its header said.
     func decode(
         _ jpegBuf: UnsafePointer<UInt8>,
@@ -264,6 +334,10 @@ public func tj3Decompress8(
     }
 
     do {
+        if try instance.decodeDirectly(jpegBuf, jpegSize, dstBuf, pitch, format) {
+            return 0
+        }
+
         let image: JPEG.Data.Rectangular<JPEG.Common> = try instance.decode(jpegBuf, jpegSize)
 
         let stride: Int = pitch == 0 ? image.width * format.size : .init(pitch)
