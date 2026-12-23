@@ -216,7 +216,13 @@ extension JPEG.Data.Spectral {
     ///
     /// The symbols, the coefficients and the errors of the block decoder in
     /// `Decode.swift`, which is the definition this is held to.
+    ///
+    /// -   Returns: The zigzag position of the last coefficient the block
+    ///     codes, which is zero when it codes nothing but its DC term. An
+    ///     amplitude is never zero, so every position counted holds a
+    ///     nonzero coefficient.
     @inline(__always)
+    @discardableResult
     static func decode(
         block coefficients: UnsafeMutablePointer<Int16>,
         dc: UnsafePointer<Int32>,
@@ -224,7 +230,7 @@ extension JPEG.Data.Spectral {
         zigzag: UnsafePointer<Int>,
         from reader: inout JPEG.Bitstream.Direct,
         predictor: inout Int32
-    ) throws(JPEG.Failure) {
+    ) throws(JPEG.Failure) -> Int {
         if reader.count < 32 {
             reader.refill()
         }
@@ -249,6 +255,7 @@ extension JPEG.Data.Spectral {
         coefficients[0] = .init(truncatingIfNeeded: predictor)
 
         var z: Int = 1
+        var last: Int = 0
         while z < 64 {
             if reader.count < 32 {
                 reader.refill()
@@ -278,8 +285,10 @@ extension JPEG.Data.Spectral {
                 truncatingIfNeeded: Self.amplitude(reader.bits, at: length, category: size)
             )
             reader.skip(length &+ size)
+            last = z
             z += 1
         }
+        return last
     }
 
     /// Decodes a whole sequential Huffman scan.
@@ -317,13 +326,17 @@ extension JPEG.Data.Spectral {
             shape.append(interleaved ? component.sampling.y : 1)
         }
         let count: Int = components.count
+        // One predictor for each plane and not for each component of the
+        // scan: a scan that names a component twice has both share one, in
+        // the general loop, and so here.
+        let planes: Int = self.planes.count
 
         var decoded: Int = 0
         try ecs.withUnsafeBufferPointer { (data) throws(JPEG.Failure) in
         try tables.withUnsafeBufferPointer { (tables) throws(JPEG.Failure) in
         try shape.withUnsafeBufferPointer { (shape) throws(JPEG.Failure) in
         try JPEG.zigzag.withUnsafeBufferPointer { (zigzag) throws(JPEG.Failure) in
-        try withUnsafeTemporaryAllocation(of: Int32.self, capacity: count) {
+        try withUnsafeTemporaryAllocation(of: Int32.self, capacity: planes) {
             (predictors) throws(JPEG.Failure) in
             // Found before anything is decoded, so a restart marker out of
             // order is reported whatever precedes it — as the general loop
@@ -367,7 +380,7 @@ extension JPEG.Data.Spectral {
                                         try Self.decode(
                                             block: scratch.baseAddress!, dc: dc, ac: ac,
                                             zigzag: zigzag, from: &reader,
-                                            predictor: &predictors[index]
+                                            predictor: &predictors[plane]
                                         )
                                     }
                                     continue
@@ -377,7 +390,7 @@ extension JPEG.Data.Spectral {
                                     try Self.decode(
                                         block: block.baseAddress!, dc: dc, ac: ac,
                                         zigzag: zigzag, from: &reader,
-                                        predictor: &predictors[index]
+                                        predictor: &predictors[plane]
                                     )
                                 }
                             }
