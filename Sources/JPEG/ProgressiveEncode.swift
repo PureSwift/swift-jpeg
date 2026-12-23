@@ -46,6 +46,11 @@ extension JPEG {
         /// they will now be read as that block's share of the run.
         mutating func endOfBand() {
             self.eobrun += 1
+            // Most blocks end a band with nothing pending, and clearing an
+            // empty array is not free: it goes through `replaceSubrange`.
+            guard !self.pending.isEmpty else {
+                return
+            }
             self.committed.append(contentsOf: self.pending)
             self.pending.removeAll(keepingCapacity: true)
         }
@@ -76,6 +81,9 @@ extension JPEG {
             }
             self.eobrun = 0
 
+            guard !self.committed.isEmpty else {
+                return
+            }
             for bit: UInt8 in self.committed {
                 bits.write(.init(bit), count: 1)
             }
@@ -84,6 +92,9 @@ extension JPEG {
 
         /// Writes the current block's queued corrections, after its symbol.
         mutating func flushPending(to bits: inout JPEG.BitstreamWriter) {
+            guard !self.pending.isEmpty else {
+                return
+            }
             for bit: UInt8 in self.pending {
                 bits.write(.init(bit), count: 1)
             }
@@ -144,11 +155,58 @@ extension JPEG.Data.Spectral {
         approximation: Int,
         progression: inout JPEG.Progression
     ) throws(JPEG.Failure) {
+        try self.withCoefficients(of: block, plane: plane) {
+            (coefficients, zigzag) throws(JPEG.Failure) in
+            try Self.encode(
+                acFirst: coefficients, zigzag: zigzag, encoder: encoder, to: &bits,
+                band: band, approximation: approximation, progression: &progression
+            )
+        }
+    }
+
+    /// Runs `body` on a block's 64 coefficients and on the zigzag order.
+    ///
+    /// Both through pointers taken once for the block. Reading a coefficient
+    /// through the plane's subscript checks the block's position and the
+    /// array's bounds each time, and reading `JPEG.zigzag` checks that the
+    /// global is initialized each time — and a progressive encode visits
+    /// every coefficient once per scan that covers it.
+    ///
+    /// A block outside the plane reads as zeros, which is what the subscript
+    /// gave for one.
+    @inline(__always)
+    private func withCoefficients(
+        of block: (x: Int, y: Int),
+        plane: Int,
+        _ body: (UnsafeBufferPointer<Int16>, UnsafeBufferPointer<Int>) throws(JPEG.Failure) -> Void
+    ) throws(JPEG.Failure) {
+        try JPEG.zigzag.withUnsafeBufferPointer { (zigzag) throws(JPEG.Failure) in
+            guard self.planes[plane].contains(x: block.x, y: block.y) else {
+                return try withUnsafeTemporaryAllocation(of: Int16.self, capacity: 64) {
+                    (zeros) throws(JPEG.Failure) in
+                    zeros.initialize(repeating: 0)
+                    try body(.init(zeros), zigzag)
+                }
+            }
+            try self.planes[plane].withBlock(x: block.x, y: block.y) {
+                (coefficients) throws(JPEG.Failure) in
+                try body(coefficients, zigzag)
+            }
+        }
+    }
+
+    private static func encode(
+        acFirst coefficients: UnsafeBufferPointer<Int16>,
+        zigzag: UnsafeBufferPointer<Int>,
+        encoder: JPEG.Table.Huffman.Encoder,
+        to bits: inout JPEG.BitstreamWriter,
+        band: Range<Int>,
+        approximation: Int,
+        progression: inout JPEG.Progression
+    ) throws(JPEG.Failure) {
         var run: Int = 0
         for k: Int in band {
-            let coefficient: Int = .init(
-                self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]]
-            )
+            let coefficient: Int = .init(coefficients[zigzag[k]])
             // Toward zero, not floor: the point transform discards magnitude,
             // and rounding a negative value away from zero would make it grow.
             let value: Int = coefficient < 0
@@ -214,12 +272,36 @@ extension JPEG.Data.Spectral {
         // The magnitudes at this bit position, and where the last newly nonzero
         // coefficient sits. Everything past that point is either zero or a
         // correction, which is what lets the tail fold into an end-of-band run.
-        var magnitudes: [Int] = .init(repeating: 0, count: 64)
+        //
+        // Scratch off the stack, not an array: this runs once for every block
+        // of every refinement scan. Only the band is read back and the first
+        // loop writes all of it, so the rest is left as it comes.
+        try self.withCoefficients(of: block, plane: plane) {
+            (coefficients, zigzag) throws(JPEG.Failure) in
+            try withUnsafeTemporaryAllocation(of: Int.self, capacity: 64) {
+                (magnitudes) throws(JPEG.Failure) in
+                try Self.encode(
+                    acRefining: coefficients, zigzag: zigzag, magnitudes: magnitudes,
+                    encoder: encoder, to: &bits, band: band,
+                    approximation: approximation, progression: &progression
+                )
+            }
+        }
+    }
+
+    private static func encode(
+        acRefining coefficients: UnsafeBufferPointer<Int16>,
+        zigzag: UnsafeBufferPointer<Int>,
+        magnitudes: UnsafeMutableBufferPointer<Int>,
+        encoder: JPEG.Table.Huffman.Encoder,
+        to bits: inout JPEG.BitstreamWriter,
+        band: Range<Int>,
+        approximation: Int,
+        progression: inout JPEG.Progression
+    ) throws(JPEG.Failure) {
         var last: Int = band.lowerBound - 1
         for k: Int in band {
-            let coefficient: Int = .init(
-                self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]]
-            )
+            let coefficient: Int = .init(coefficients[zigzag[k]])
             let magnitude: Int = (coefficient < 0 ? -coefficient : coefficient) >> approximation
             magnitudes[k] = magnitude
             if magnitude == 1 {
@@ -255,9 +337,7 @@ extension JPEG.Data.Spectral {
 
             try progression.flush(to: &bits, using: encoder)
 
-            let coefficient: Int = .init(
-                self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]]
-            )
+            let coefficient: Int = .init(coefficients[zigzag[k]])
             try encoder.encode(.init(truncatingIfNeeded: run << 4 | 1), to: &bits)
             // Magnitude is always exactly one here, so only the sign is sent.
             bits.write(coefficient < 0 ? 0 : 1, count: 1)
