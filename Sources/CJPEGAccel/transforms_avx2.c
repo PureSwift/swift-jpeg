@@ -305,7 +305,70 @@ void jpeg_accel_fdct8_avx2(const uint16_t *JPEG_NONNULL samples,
     }
 }
 
+TARGET_AVX2
+void jpeg_accel_fdct8_quantize_avx2(const uint16_t *JPEG_NONNULL samples,
+                                    intptr_t stride, int32_t precision,
+                                    const uint32_t *JPEG_NONNULL multipliers,
+                                    const uint32_t *JPEG_NONNULL addends,
+                                    int16_t *JPEG_NONNULL levels) {
+    const __m256i level = _mm256_set1_epi32(1 << (precision - 1));
+
+    __m256i d[8];
+    for (int i = 0; i < 8; i++) {
+        __m128i raw = _mm_loadu_si128((const __m128i *)(samples + i * stride));
+        d[i] = _mm256_sub_epi32(_mm256_cvtepu16_epi32(raw), level);
+    }
+
+    /* The transform exactly as `jpeg_accel_fdct8_avx2` runs it. */
+    transpose8(d);
+    fdct_pass(d, CONST_BITS - PASS_BITS, CONST_BITS - PASS_BITS, PASS_BITS);
+    transpose8(d);
+    fdct_pass(d, CONST_BITS + PASS_BITS + SCALE_BITS,
+              CONST_BITS + PASS_BITS + SCALE_BITS, -(PASS_BITS + SCALE_BITS));
+
+    for (int i = 0; i < 8; i++) {
+        const __m256i multiplier =
+            _mm256_loadu_si256((const __m256i *)(multipliers + i * 8));
+        const __m256i addend =
+            _mm256_loadu_si256((const __m256i *)(addends + i * 8));
+
+        /* `(|c| + addend) * multiplier >> 32`, eight at a time. AVX2 multiplies
+         * 32 by 32 to 64 only on the even lanes, so the odd lanes are shifted
+         * down, multiplied the same way, and their high halves — which already
+         * sit in the odd positions — are blended back in. */
+        const __m256i numerator =
+            _mm256_add_epi32(_mm256_abs_epi32(d[i]), addend);
+        const __m256i even =
+            _mm256_srli_epi64(_mm256_mul_epu32(numerator, multiplier), 32);
+        const __m256i odd =
+            _mm256_mul_epu32(_mm256_srli_epi64(numerator, 32),
+                             _mm256_srli_epi64(multiplier, 32));
+        const __m256i magnitude = _mm256_blend_epi32(even, odd, 0xAA);
+
+        /* The coefficient's sign back on. A zero coefficient quantizes to a
+         * zero magnitude, so that `sign` zeroes its lane changes nothing. */
+        const __m256i signed32 = _mm256_sign_epi32(magnitude, d[i]);
+
+        /* Narrow to 16 bits. The pack works within each 128-bit half, so the
+         * two halves' results are gathered into the low one afterward. A level
+         * always fits: it is no larger than the coefficient it came from. */
+        const __m256i packed = _mm256_permute4x64_epi64(
+            _mm256_packs_epi32(signed32, signed32), 0x08);
+        _mm_storeu_si128((__m128i *)(levels + i * 8),
+                         _mm256_castsi256_si128(packed));
+    }
+}
+
 #else
+
+void jpeg_accel_fdct8_quantize_avx2(const uint16_t *JPEG_NONNULL samples,
+                                    intptr_t stride, int32_t precision,
+                                    const uint32_t *JPEG_NONNULL multipliers,
+                                    const uint32_t *JPEG_NONNULL addends,
+                                    int16_t *JPEG_NONNULL levels) {
+    (void)samples; (void)stride; (void)precision;
+    (void)multipliers; (void)addends; (void)levels;
+}
 
 void jpeg_accel_idct8_avx2(const int32_t *JPEG_NONNULL coefficients,
                            int32_t precision, uint16_t *JPEG_NONNULL samples) {
