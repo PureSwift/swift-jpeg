@@ -320,13 +320,14 @@ image on the same AVX2 machine now measures:
 | 4:2:0 | 0.0100 s | 104 Mpixel/s | 0.0103 s | 102 Mpixel/s |
 | 4:4:4 | 0.0154 s | 68 Mpixel/s | 0.0188 s | 56 Mpixel/s |
 | gray | 0.0084 s | 126 Mpixel/s | 0.0089 s | 118 Mpixel/s |
-| progressive 4:2:0 | 0.0325 s | 32 Mpixel/s | 0.1228 s | 8.5 Mpixel/s |
+| progressive 4:2:0 | 0.0325 s | 32 Mpixel/s | 0.0956 s | 10.5 Mpixel/s |
 
 `swift run -c release jpeg-benchmark --pixels` reproduces it. These are not
 comparable with the first table: that one goes through the C ABI and was taken
 before the work described here, and libjpeg-turbo has not been measured again
-beside these. The progressive encode figure is as slow as it looks; nothing has
-been done for it yet.
+beside these. The progressive encode figure is as slow as it looks: its
+refinement scans walk every coefficient of every block twice, and little has
+been done for them yet.
 
 What moved these is less the kernels than what sits between them. An image used
 to pass through an interleaved tier in both directions, six bytes a pixel
