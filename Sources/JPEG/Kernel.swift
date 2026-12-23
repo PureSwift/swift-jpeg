@@ -403,6 +403,105 @@ extension JPEG.Kernel {
     ///
     /// Mainly for tests, which need to check an accelerated kernel against the
     /// one it replaced and so must be able to get back to it.
+    /// Dequantizes a block and inverse-transforms it to eight rows of bytes.
+    ///
+    /// The eight-bit form of ``DequantizeInverseTransform``: the same
+    /// transform and the same rounding, with each sample stored as the byte
+    /// an eight-bit image holds it in, and the rows written where they
+    /// belong rather than to a scratch block that is then copied.
+    ///
+    /// -   Parameters:
+    ///     -   levels: 64 quantized coefficients in row-major order.
+    ///     -   factors: 64 quantization factors in row-major order.
+    ///     -   rows: The first of the eight rows of eight samples.
+    ///     -   stride: The distance in bytes from one row to the next.
+    public typealias InverseTransformBytes = @convention(c) (
+        _ levels: UnsafePointer<Int16>,
+        _ factors: UnsafePointer<UInt16>,
+        _ rows: UnsafeMutablePointer<UInt8>,
+        _ stride: Int
+    ) -> Void
+
+    /// Doubles a run of eight-bit samples in both directions.
+    ///
+    /// The eight-bit form of ``UpsamplePairs``, with the same contract: for
+    /// each `k` below `pairs` it writes two samples, the first blending
+    /// columns `k - 1` and `k` with weights 1 and 3, the second blending
+    /// columns `k` and `k + 1` with weights 3 and 1, each column being
+    /// `v0` times the row above plus `v1` times the row below, and the sum
+    /// rounded to a sixteenth. It reads one sample before each pointer and
+    /// one past `pairs`.
+    public typealias UpsamplePairsBytes = @convention(c) (
+        _ above: UnsafePointer<UInt8>,
+        _ below: UnsafePointer<UInt8>,
+        _ pairs: Int,
+        _ v0: Int32,
+        _ v1: Int32,
+        _ out: UnsafeMutablePointer<UInt8>
+    ) -> Void
+
+    /// Converts a row of eight-bit Y, Cb and Cr, each in its own run, to
+    /// packed RGB.
+    ///
+    /// Exactly `count` pixels are read and exactly `3 * count` bytes
+    /// written.
+    public typealias ColorTransformBytes = @convention(c) (
+        _ y: UnsafePointer<UInt8>,
+        _ cb: UnsafePointer<UInt8>,
+        _ cr: UnsafePointer<UInt8>,
+        _ count: Int,
+        _ rgb: UnsafeMutablePointer<UInt8>
+    ) -> Void
+
+    public nonisolated(unsafe)
+    static var inverseTransformBytes: InverseTransformBytes = Self.portableInverseBytes
+
+    public nonisolated(unsafe)
+    static var upsamplePairsBytes: UpsamplePairsBytes = Self.portableUpsamplePairsBytes
+
+    public nonisolated(unsafe)
+    static var colorTransformBytes: ColorTransformBytes = Self.portableColorBytes
+
+    private static let portableInverseBytes: InverseTransformBytes = {
+        levels, factors, rows, stride in
+        withUnsafeTemporaryAllocation(of: Int32.self, capacity: 64) { coefficients in
+            withUnsafeTemporaryAllocation(of: UInt16.self, capacity: 64) { samples in
+                for z: Int in 0 ..< 64 {
+                    coefficients[z] = .init(levels[z]) &* .init(factors[z])
+                }
+                JPEG.IDCT.transform8(.init(coefficients), precision: 8, into: samples)
+                for y: Int in 0 ..< 8 {
+                    let row: UnsafeMutablePointer<UInt8> = rows + y * stride
+                    for x: Int in 0 ..< 8 {
+                        row[x] = .init(truncatingIfNeeded: samples[y << 3 | x])
+                    }
+                }
+            }
+        }
+    }
+
+    private static let portableUpsamplePairsBytes: UpsamplePairsBytes = {
+        above, below, pairs, v0, v1, out in
+        var previous: Int32 = v0 * .init(above[-1]) + v1 * .init(below[-1])
+        var current: Int32 = v0 * .init(above[0]) + v1 * .init(below[0])
+        for k: Int in 0 ..< pairs {
+            let next: Int32 = v0 * .init(above[k + 1]) + v1 * .init(below[k + 1])
+            out[2 * k] = .init(truncatingIfNeeded: (previous + 3 * current + 8) >> 4)
+            out[2 * k + 1] = .init(truncatingIfNeeded: (3 * current + next + 8) >> 4)
+            previous = current
+            current = next
+        }
+    }
+
+    private static let portableColorBytes: ColorTransformBytes = { y, cb, cr, count, rgb in
+        for i: Int in 0 ..< count {
+            let pixel: JPEG.RGB = JPEG.YCbCr.init(y: y[i], cb: cb[i], cr: cr[i]).rgb
+            rgb[3 * i] = pixel.r
+            rgb[3 * i + 1] = pixel.g
+            rgb[3 * i + 2] = pixel.b
+        }
+    }
+
     public static func reset() {
         Self.inverseTransform = Self.portableInverse
         Self.forwardTransform = Self.portableForward
@@ -415,6 +514,9 @@ extension JPEG.Kernel {
         Self.planarColorTransform = nil
         Self.planarForwardColorTransform = nil
         Self.boxPairs = nil
+        Self.inverseTransformBytes = Self.portableInverseBytes
+        Self.upsamplePairsBytes = Self.portableUpsamplePairsBytes
+        Self.colorTransformBytes = Self.portableColorBytes
         Self.description = "portable"
     }
 }
