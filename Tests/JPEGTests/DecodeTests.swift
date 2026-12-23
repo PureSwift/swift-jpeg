@@ -215,4 +215,115 @@ struct DecodeTests {
             #expect(count == 0, "plane \(plane) at scale 3: \(count) samples are not the midpoint")
         }
     }
+
+    /// The decoder written for sequential scans must do what the general
+    /// scan loop does — to a good file and to a bad one.
+    ///
+    /// It reads the caller's bytes where they lie and takes the stuffing out
+    /// as it goes, where the general loop copies each restart interval and
+    /// unstuffs the copy. Agreeing on well-formed files is the easy half and
+    /// the fixtures cover it. The half that matters is everything else,
+    /// because the bit reader is the part of a decoder that meets hostile
+    /// input first:
+    ///
+    /// -   **truncation**, at every length near the end and at a spread of
+    ///     lengths before it, where one reader runs out of bytes mid-symbol
+    ///     and both have to go on producing zeros;
+    /// -   **a changed byte**, anywhere in the entropy coded data, which
+    ///     desynchronizes the codes and must lead both to the same
+    ///     coefficients or the same error;
+    /// -   **an `0xFF` written into the data**, followed by whatever was
+    ///     there: a marker where none belongs, a restart marker out of
+    ///     turn, or a stuffed zero the encoder never wrote. What a reader
+    ///     does with the byte after `0xFF` is the one rule of the format the
+    ///     two implement separately.
+    ///
+    /// Both are compared on the coefficients they produce, or the error
+    /// they throw.
+    ///
+    /// One file at a time: which decoder runs is a global switch, and two
+    /// of these at once would each be flipping it under the other.
+    @Test(.serialized, arguments: ["gray", "full", "subsampled", "wide", "restarts", "aligned"])
+    func directSequentialDecoderAgrees(_ name: String) throws {
+        let bytes: [UInt8] = try Self.resource(name, "jpg")
+
+        func outcome(_ bytes: [UInt8], direct: Bool) -> String {
+            JPEG.Bitstream.Direct.isEnabled = direct
+            defer { JPEG.Bitstream.Direct.isEnabled = true }
+            do {
+                let image: JPEG.Data.Spectral<JPEG.Common> = try .decompress(bytes)
+                var hash: UInt64 = 0xCBF2_9CE4_8422_2325
+                for plane: Int in image.planes.indices {
+                    let blocks: (x: Int, y: Int) = image.planes[plane].blocks
+                    for y: Int in 0 ..< blocks.y {
+                        for x: Int in 0 ..< blocks.x {
+                            image.planes[plane].withBlock(x: x, y: y) {
+                                for value: Int16 in $0 {
+                                    hash = (hash ^ UInt64(UInt16(bitPattern: value)))
+                                        &* 0x0000_0100_0000_01B3
+                                }
+                            }
+                        }
+                    }
+                }
+                return "image \(hash)"
+            } catch {
+                return "error \(error)"
+            }
+        }
+
+        // The entropy coded data starts after the scan header: the last
+        // SOS marker, since these are single-scan files.
+        var start: Int = 0
+        for i: Int in 0 ..< bytes.count - 1 where bytes[i] == 0xFF && bytes[i + 1] == 0xDA {
+            start = i + 2 + (Int(bytes[i + 2]) << 8 | Int(bytes[i + 3]))
+        }
+        try #require(start > 0 && start < bytes.count - 2)
+
+        var state: UInt64 = 0x5EED ^ UInt64(bytes.count)
+        func random(_ bound: Int) -> Int {
+            state ^= state >> 12; state ^= state << 25; state ^= state >> 27
+            return .init((state &* 2685821657736338717) >> 33) % bound
+        }
+
+        var variants: [[UInt8]] = [bytes]
+        for cut: Int in 1 ... 24 {
+            variants.append(.init(bytes[..<(bytes.count - cut)]))
+        }
+        for _: Int in 0 ..< 24 {
+            variants.append(.init(bytes[..<(start + random(bytes.count - start))]))
+        }
+        for _: Int in 0 ..< 80 {
+            var changed: [UInt8] = bytes
+            changed[start + random(bytes.count - start - 2)] = .init(random(256))
+            variants.append(changed)
+        }
+        for following: UInt8 in [0x00, 0xFF, 0xD0, 0xD1, 0xD7, 0xD9, 0xC4, 0x01] {
+            for _: Int in 0 ..< 8 {
+                var changed: [UInt8] = bytes
+                let at: Int = start + random(bytes.count - start - 3)
+                changed[at] = 0xFF
+                changed[at + 1] = following
+                variants.append(changed)
+                // And inserted, so that everything after it moves.
+                var inserted: [UInt8] = bytes
+                inserted.insert(contentsOf: [0xFF, following], at: at)
+                variants.append(inserted)
+            }
+        }
+
+        var errors: Int = 0
+        for (index, variant): (Int, [UInt8]) in variants.enumerated() {
+            let expected: String = outcome(variant, direct: false)
+            let actual: String = outcome(variant, direct: true)
+            #expect(actual == expected, "\(name) variant \(index)")
+            if expected.hasPrefix("error") {
+                errors += 1
+            }
+        }
+        // Both kinds of outcome have to have been seen, or one of the two
+        // halves of the comparison never ran.
+        #expect(errors > 0)
+        #expect(errors < variants.count)
+    }
 }
