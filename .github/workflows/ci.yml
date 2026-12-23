@@ -119,6 +119,38 @@ jobs:
         run: |
           ./.build/release/jpeg-benchmark --check | tee /tmp/benchmark.txt
 
+      # The same CMake the test job installs, for the same reason, and the
+      # library this one claims to stand in for. Only its runtime is needed:
+      # the comparison is compiled against this repository's header and
+      # linked against this repository's build, and it is the loader that
+      # decides which of the two it then runs against.
+      #
+      # Ubuntu calls the package libturbojpeg and Debian libturbojpeg0, so
+      # both are tried. Neither being there is not an error: the script says
+      # that the other library was not measured and carries on.
+      - name: CMake, Ninja and libjpeg-turbo
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ninja-build curl
+          apt-get install -y --no-install-recommends libturbojpeg \
+            || apt-get install -y --no-install-recommends libturbojpeg0 \
+            || echo "::warning::no libturbojpeg package; the comparison will be one-sided"
+          version=3.31.6
+          arch=$(uname -m)
+          curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${version}/cmake-${version}-linux-${arch}.tar.gz" \
+            | tar xz -C /opt
+          echo "/opt/cmake-${version}-linux-${arch}/bin" >> "$GITHUB_PATH"
+
+      # One C program against both libraries, on the same runner in the same
+      # minute. It is the only place the two are measured side by side, and a
+      # figure for one of them taken anywhere else says nothing about the
+      # other. Like the absolute times above, it is recorded and not judged.
+      - name: Compare with libjpeg-turbo
+        env:
+          CC: clang
+        run: |
+          ./Conformance/benchmark.sh | tee /tmp/comparison.txt
+
       # Recorded on the run summary so a human can watch the absolute numbers
       # drift over time, which is what they are good for. Nothing fails on them.
       - name: Record
@@ -129,5 +161,11 @@ jobs:
             echo ""
             echo '```'
             cat /tmp/benchmark.txt || echo "benchmark did not run"
+            echo '```'
+            echo ""
+            echo "Through the C ABI, beside libjpeg-turbo:"
+            echo ""
+            echo '```'
+            cat /tmp/comparison.txt || echo "comparison did not run"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
