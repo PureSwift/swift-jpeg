@@ -43,8 +43,8 @@ extension JPEG.Layout {
             keys: keys,
             residents: residents,
             scale: .init(
-                x: sampling.map(\.x).max() ?? 1,
-                y: sampling.map(\.y).max() ?? 1
+                x: sampling.map { $0.x }.max() ?? 1,
+                y: sampling.map { $0.y }.max() ?? 1
             )
         )
     }
