@@ -595,4 +595,71 @@ struct AccelerateTests {
             }
         }
     }
+
+    /// The nonzero-coefficient scan must set exactly the bits of the nonzero
+    /// positions.
+    ///
+    /// The entropy encoder codes what this reports and nothing else, so a
+    /// bit missing is a coefficient silently dropped from the file and a bit
+    /// extra is a zero coded as though it were not — which the encoder has no
+    /// symbol for. Neither would fail to decode.
+    ///
+    /// Each of the 64 positions is tried alone, which is what catches lanes
+    /// put back in the wrong order: the kernel narrows sixteen-bit compares
+    /// to bytes with a pack that interleaves by half-register. Each is also
+    /// tried as the only zero. The values include the ones a narrowing
+    /// mistake would misread — a coefficient whose low byte is zero, one
+    /// whose high byte is, and the most negative.
+    @Test("nonzero scan matches")
+    func nonzeroMask() throws {
+        var generator: Generator = .init(seed: 0x0B17)
+        var blocks: Int = 0
+        var mismatches: Int = 0
+
+        func reference(_ block: [Int16]) -> UInt64 {
+            var mask: UInt64 = 0
+            for (index, value): (Int, Int16) in block.enumerated() where value != 0 {
+                mask |= 1 << UInt64(index)
+            }
+            return mask
+        }
+
+        try Self.accelerated { _ in
+            guard let scan: JPEG.Kernel.NonzeroMask = JPEG.Kernel.nonzeroMask else {
+                return
+            }
+            func check(_ block: [Int16]) {
+                blocks += 1
+                if scan(block) != reference(block) {
+                    mismatches += 1
+                }
+            }
+
+            let values: [Int16] = [1, -1, 0x0100, 0x00FF, -0x0100, .min, .max]
+            for value: Int16 in values {
+                for position: Int in 0 ..< 64 {
+                    var alone: [Int16] = .init(repeating: 0, count: 64)
+                    alone[position] = value
+                    check(alone)
+
+                    var missing: [Int16] = .init(repeating: value, count: 64)
+                    missing[position] = 0
+                    check(missing)
+                }
+            }
+            check(.init(repeating: 0, count: 64))
+
+            // Every density from almost empty to almost full.
+            for round: Int in 0 ..< 4000 {
+                let threshold: UInt64 = .init(round % 65)
+                var block: [Int16] = .init(repeating: 0, count: 64)
+                for position: Int in 0 ..< 64 where generator.next() % 64 < threshold {
+                    block[position] = .init(truncatingIfNeeded: generator.next())
+                }
+                check(block)
+            }
+            try #require(blocks > 4000)
+        }
+        #expect(mismatches == 0, "\(mismatches) of \(blocks) blocks")
+    }
 }
