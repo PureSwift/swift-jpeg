@@ -143,7 +143,17 @@ print("")
 // stages: 4:4:4 has no resampling and three times the chroma to transform, gray
 // has no color at all, and progressive makes ten passes over coefficients the
 // sequential coder touches once.
-let packed: [UInt8] = pixels.flatMap { [$0.r, $0.g, $0.b] }
+// A loop and not `flatMap`: a closure written at the top level of `main.swift`
+// is isolated to the main actor, and Swift checks that isolation on every call
+// — a million executor checks and a million three-element arrays, which were
+// a tenth of a profile of this program without being any part of the codec.
+var packed: [UInt8] = []
+packed.reserveCapacity(pixels.count * 3)
+for pixel: JPEG.RGB in pixels {
+    packed.append(pixel.r)
+    packed.append(pixel.g)
+    packed.append(pixel.b)
+}
 let picture: JPEG.Image = .init(width: side, height: side, format: .rgb, pixels: packed)
 
 print("pixels")
@@ -153,7 +163,28 @@ for (name, options): (String, JPEG.EncodeOptions) in [
     ("gray", .init(quality: 85, subsampling: .gray)),
     ("progressive", .init(quality: 85, subsampling: .s420, progressive: true)),
 ] {
+    // `--coding 4:2:0` times that row alone, which is what a profile of one
+    // pipeline wants: the four share every function name, so a profile of all
+    // of them cannot be read back apart.
+    if  let flag: Int = arguments.firstIndex(of: "--coding"),
+        arguments.indices.contains(flag + 1),
+        arguments[flag + 1] != name
+    {
+        continue
+    }
     let file: [UInt8] = try JPEG.encode(picture, options: options)
+    // The size and a hash of the file, so that a change meant to make the
+    // encoder faster can be seen not to have changed a byte of what it writes.
+    // FNV-1a: this is a fingerprint to compare two runs by, not a checksum
+    // anything depends on.
+    var hash: UInt64 = 0xcbf29ce484222325
+    for byte: UInt8 in file {
+        hash = (hash ^ UInt64(byte)) &* 0x100000001b3
+    }
+    print(String(
+        format: "  %@  %d bytes  %016llx",
+        name.padding(toLength: 11, withPad: " ", startingAt: 0), file.count, hash
+    ))
     let encodeTime: Double = try best(reps) {
         _ = try JPEG.encode(picture, options: options)
     }
