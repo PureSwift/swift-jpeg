@@ -485,3 +485,147 @@ void jpeg_accel_ycc_to_rgb_avx2(const uint16_t *interleaved, ptrdiff_t count,
     ycc_to_rgb_scalar(interleaved, count, left, right, rgb);
 #endif
 }
+
+/* Eight-bit Y, Cb and Cr, each in its own run, to packed RGB: sixteen pixels
+ * an iteration, in 16-bit lanes.
+ *
+ * The conversion is defined with 16 fractional bits, and its coefficients do
+ * not fit a signed word — 1.402 is 91881. What makes 16-bit lanes possible is
+ * splitting each coefficient into a whole part, which is an add, and a
+ * fraction that does fit:
+ *
+ *     R = Y + Cr     + ((26345 * Cr + 32768) >> 16)        1.402 = 1 + 0.402
+ *     B = Y + 2 * Cb + ((-14942 * Cb + 32768) >> 16)       1.772 = 2 - 0.228
+ *     G = Y - Cr     + ((-22554 * Cb + 18734 * Cr + 32768) >> 16)
+ *                                                  -0.714 = -1 + 0.286
+ *
+ * These are the same integers as the definition's: the whole part times
+ * 65536 passes through the shift untouched.
+ *
+ * The high-half multiply drops the low 16 bits without rounding, so the
+ * rounded one-term products are formed as libjpeg-turbo forms them: multiply
+ * twice the chroma, which leaves one bit below the point, then add one and
+ * halve. A floor of a floor is the floor of the whole, so that is exactly
+ * (c * k + 32768) >> 16. The two-term product for green goes through the
+ * multiply-and-add, which keeps all 32 bits. */
+static void ycc_rows_to_rgb_scalar(const uint8_t *y, const uint8_t *cb,
+                                   const uint8_t *cr, ptrdiff_t count,
+                                   uint8_t *rgb) {
+    for (ptrdiff_t i = 0; i < count; ++i) {
+        const int32_t luma = ((int32_t)y[i] << 16) + 32768;
+        const int32_t u = (int32_t)cb[i] - 128;
+        const int32_t v = (int32_t)cr[i] - 128;
+        const int32_t r = (luma + 91881 * v) >> 16;
+        const int32_t g = (luma - 22554 * u - 46802 * v) >> 16;
+        const int32_t b = (luma + 116130 * u) >> 16;
+        rgb[3 * i] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+        rgb[3 * i + 1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+        rgb[3 * i + 2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+
+/* Sixteen words, saturated to sixteen bytes in order. */
+TARGET_AVX2 static inline __m128i narrow16(__m256i v) {
+    return _mm256_castsi256_si128(
+        _mm256_permute4x64_epi64(_mm256_packus_epi16(v, v), 0xD8));
+}
+
+TARGET_AVX2 static void ycc_rows_to_rgb_vector(const uint8_t *y,
+                                               const uint8_t *cb,
+                                               const uint8_t *cr,
+                                               ptrdiff_t count, uint8_t *rgb) {
+    const __m256i bias = _mm256_set1_epi16(128);
+    const __m256i one = _mm256_set1_epi16(1);
+    const __m256i crToR = _mm256_set1_epi16(26345);
+    const __m256i cbToB = _mm256_set1_epi16(-14942);
+    const __m256i toG = _mm256_set1_epi32((int)(((uint32_t)18734 << 16)
+                                                | (uint16_t)-22554));
+    const __m256i half = _mm256_set1_epi32(32768);
+
+    /* Where each byte of the 48 comes from: byte p is channel p % 3 of
+     * pixel p / 3. */
+    const __m128i r0 = _mm_setr_epi8(0, N, N, 1, N, N, 2, N, N, 3, N, N, 4, N, N, 5);
+    const __m128i g0 = _mm_setr_epi8(N, 0, N, N, 1, N, N, 2, N, N, 3, N, N, 4, N, N);
+    const __m128i b0 = _mm_setr_epi8(N, N, 0, N, N, 1, N, N, 2, N, N, 3, N, N, 4, N);
+    const __m128i r1 = _mm_setr_epi8(N, N, 6, N, N, 7, N, N, 8, N, N, 9, N, N, 10, N);
+    const __m128i g1 = _mm_setr_epi8(5, N, N, 6, N, N, 7, N, N, 8, N, N, 9, N, N, 10);
+    const __m128i b1 = _mm_setr_epi8(N, 5, N, N, 6, N, N, 7, N, N, 8, N, N, 9, N, N);
+    const __m128i r2 = _mm_setr_epi8(N, 11, N, N, 12, N, N, 13, N, N, 14, N, N, 15, N, N);
+    const __m128i g2 = _mm_setr_epi8(N, N, 11, N, N, 12, N, N, 13, N, N, 14, N, N, 15, N);
+    const __m128i b2 = _mm_setr_epi8(10, N, N, 11, N, N, 12, N, N, 13, N, N, 14, N, N, 15);
+
+    for (ptrdiff_t i = 0; i < count; i += 16) {
+        const __m256i luma = _mm256_cvtepu8_epi16(
+            _mm_loadu_si128((const __m128i *)(y + i)));
+        const __m256i u = _mm256_sub_epi16(
+            _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(cb + i))),
+            bias);
+        const __m256i v = _mm256_sub_epi16(
+            _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(cr + i))),
+            bias);
+
+        const __m256i red = _mm256_add_epi16(
+            _mm256_add_epi16(luma, v),
+            _mm256_srai_epi16(
+                _mm256_add_epi16(
+                    _mm256_mulhi_epi16(_mm256_slli_epi16(v, 1), crToR), one),
+                1));
+        const __m256i blue = _mm256_add_epi16(
+            _mm256_add_epi16(luma, _mm256_slli_epi16(u, 1)),
+            _mm256_srai_epi16(
+                _mm256_add_epi16(
+                    _mm256_mulhi_epi16(_mm256_slli_epi16(u, 1), cbToB), one),
+                1));
+        /* Cb and Cr side by side in each 32-bit lane, for the multiply-and-
+         * add. The unpacks split each half of the register and the pack
+         * joins it again in the order it had. */
+        const __m256i low = _mm256_srai_epi32(
+            _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_unpacklo_epi16(u, v), toG), half),
+            16);
+        const __m256i high = _mm256_srai_epi32(
+            _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_unpackhi_epi16(u, v), toG), half),
+            16);
+        const __m256i green = _mm256_add_epi16(_mm256_sub_epi16(luma, v),
+                                               _mm256_packs_epi32(low, high));
+
+        const __m128i r = narrow16(red);
+        const __m128i g = narrow16(green);
+        const __m128i b = narrow16(blue);
+        uint8_t *out = rgb + 3 * i;
+        _mm_storeu_si128(
+            (__m128i *)out,
+            _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(r, r0),
+                                      _mm_shuffle_epi8(g, g0)),
+                         _mm_shuffle_epi8(b, b0)));
+        _mm_storeu_si128(
+            (__m128i *)(out + 16),
+            _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(r, r1),
+                                      _mm_shuffle_epi8(g, g1)),
+                         _mm_shuffle_epi8(b, b1)));
+        _mm_storeu_si128(
+            (__m128i *)(out + 32),
+            _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(r, r2),
+                                      _mm_shuffle_epi8(g, g2)),
+                         _mm_shuffle_epi8(b, b2)));
+    }
+}
+
+#endif
+
+void jpeg_accel_ycc_rows_to_rgb_avx2(const uint8_t *y, const uint8_t *cb,
+                                     const uint8_t *cr, ptrdiff_t count,
+                                     uint8_t *rgb) {
+    ptrdiff_t done = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    done = count & ~(ptrdiff_t)15;
+    if (done > 0) {
+        ycc_rows_to_rgb_vector(y, cb, cr, done, rgb);
+    }
+#endif
+    ycc_rows_to_rgb_scalar(y + done, cb + done, cr + done, count - done,
+                           rgb + 3 * done);
+}
