@@ -245,6 +245,29 @@ extension JPEG.Table.Quantization {
             self.entries = entries
         }
 
+        /// The table as two arrays of 32-bit values, or nil if a multiplier
+        /// does not fit one.
+        ///
+        /// The form a vector kernel wants: eight multipliers to a register,
+        /// where the paired 64-bit entries above are laid out for a scalar
+        /// loop. Only a factor of 1 fails to narrow — its multiplier is
+        /// `2^32 + 1` — and a table with one in it quantizes through the
+        /// entries instead.
+        var narrowed: (multipliers: [UInt32], addends: [UInt32])? {
+            var multipliers: [UInt32] = []
+            var addends: [UInt32] = []
+            multipliers.reserveCapacity(64)
+            addends.reserveCapacity(64)
+            for entry: Entry in self.entries {
+                guard let multiplier: UInt32 = .init(exactly: entry.multiplier) else {
+                    return nil
+                }
+                multipliers.append(multiplier)
+                addends.append(entry.addend)
+            }
+            return (multipliers, addends)
+        }
+
         /// Runs `body` on the 64 entries, without a bounds check per access.
         func withUnsafeEntries<T>(_ body: (UnsafeBufferPointer<Entry>) -> T) -> T {
             self.entries.withUnsafeBufferPointer(body)
