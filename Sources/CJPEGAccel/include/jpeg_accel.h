@@ -160,6 +160,26 @@ void jpeg_accel_ycc_to_rgb_avx2(const uint16_t *JPEG_NONNULL interleaved,
                                 int32_t shift,
                                 uint8_t *JPEG_NONNULL rgb);
 
+/* The encoding conversion writing each component to a row of its own. The
+ * samples the interleaved form writes, in three places. */
+void jpeg_accel_rgb_to_ycc_planar_avx2(const uint8_t *JPEG_NONNULL pixels,
+                                       int32_t size,
+                                       int32_t red,
+                                       int32_t green,
+                                       int32_t blue,
+                                       ptrdiff_t count,
+                                       uint16_t *JPEG_NONNULL y,
+                                       uint16_t *JPEG_NONNULL cb,
+                                       uint16_t *JPEG_NONNULL cr);
+
+/* Averages 2x2 boxes: out[i] is the sum of above[2i], above[2i + 1],
+ * below[2i] and below[2i + 1], plus two, shifted right by two. Samples must
+ * be below 1 << 14. */
+void jpeg_accel_box_pairs_avx2(const uint16_t *JPEG_NONNULL above,
+                               const uint16_t *JPEG_NONNULL below,
+                               ptrdiff_t count,
+                               uint16_t *JPEG_NONNULL out);
+
 /* The same conversion with each component in a row of its own: `count`
  * samples of y, of cb and of cr. Byte for byte what the interleaved form
  * writes for the same samples. */
