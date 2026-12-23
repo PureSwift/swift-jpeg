@@ -386,6 +386,51 @@ uint64_t jpeg_accel_nonzero_mask_avx2(const int16_t *JPEG_NONNULL block) {
     return ~zeros;
 }
 
+/* The same transform to eight rows of bytes, written where they belong.
+ *
+ * An eight-bit image stores its samples as bytes, and the caller that wants
+ * them that way was getting sixteen-bit ones in a scratch block and copying
+ * them out a row at a time. The arithmetic is unchanged: the two packs
+ * saturate, first to a signed word and then to an unsigned byte, and a value
+ * saturated twice in that order is the value clamped to 0...255, which is
+ * what the sixteen-bit form does with a min and a max.
+ *
+ * Two rows are packed together. Within each half of the register the first
+ * pack leaves four samples of one row beside four of the next, so the bytes
+ * come out as the halves of two rows, and one unpack puts the halves of each
+ * row side by side. */
+TARGET_AVX2
+void jpeg_accel_dequantize_idct8_bytes_avx2(const int16_t *JPEG_NONNULL levels,
+                                            const uint16_t *JPEG_NONNULL factors,
+                                            uint8_t *JPEG_NONNULL rows,
+                                            ptrdiff_t stride) {
+    __m256i d[8];
+    for (int i = 0; i < 8; i++) {
+        const __m256i level = _mm256_cvtepi16_epi32(
+            _mm_loadu_si128((const __m128i *)(levels + i * 8)));
+        const __m256i factor = _mm256_cvtepu16_epi32(
+            _mm_loadu_si128((const __m128i *)(factors + i * 8)));
+        d[i] = _mm256_mullo_epi32(level, factor);
+    }
+    idct_pass(d, CONST_BITS - PASS_BITS);
+    transpose8(d);
+    idct_pass(d, CONST_BITS + PASS_BITS + 3);
+    transpose8(d);
+
+    const __m256i shift = _mm256_set1_epi32(128);
+    for (int i = 0; i < 8; i += 2) {
+        const __m256i a = _mm256_add_epi32(d[i], shift);
+        const __m256i b = _mm256_add_epi32(d[i + 1], shift);
+        const __m256i words = _mm256_packs_epi32(a, b);
+        const __m256i bytes = _mm256_packus_epi16(words, words);
+        const __m128i both = _mm_unpacklo_epi32(
+            _mm256_castsi256_si128(bytes), _mm256_extracti128_si256(bytes, 1));
+        _mm_storel_epi64((__m128i *)(rows + i * stride), both);
+        _mm_storel_epi64((__m128i *)(rows + (i + 1) * stride),
+                         _mm_srli_si128(both, 8));
+    }
+}
+
 #else
 
 uint64_t jpeg_accel_nonzero_mask_avx2(const int16_t *JPEG_NONNULL block) {
@@ -417,6 +462,13 @@ void jpeg_accel_dequantize_idct8_avx2(const int16_t *JPEG_NONNULL levels,
 void jpeg_accel_fdct8_avx2(const uint16_t *JPEG_NONNULL samples,
                            int32_t precision, int32_t *JPEG_NONNULL coefficients) {
     (void)samples; (void)precision; (void)coefficients;
+}
+
+void jpeg_accel_dequantize_idct8_bytes_avx2(const int16_t *JPEG_NONNULL levels,
+                                            const uint16_t *JPEG_NONNULL factors,
+                                            uint8_t *JPEG_NONNULL rows,
+                                            ptrdiff_t stride) {
+    (void)levels; (void)factors; (void)rows; (void)stride;
 }
 
 #endif
