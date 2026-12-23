@@ -106,9 +106,18 @@ extension JPEG.Table.Huffman {
         }
         bits[i] -= 1
 
+        // Symbols in order of the length the construction gave them, which is
+        // the order the adjusted counts are then dealt out in. Through 32 and
+        // not 16: pushing the overlong codes down above changed how many codes
+        // each length has, not `codesize`, so a symbol the construction put
+        // past sixteen bits is still recorded there. Stopping at sixteen left
+        // every such symbol out, the list came up short of the counts, and the
+        // table was rejected as malformed — for any image whose statistics
+        // are skewed enough to want a seventeen-bit code, which a megapixel
+        // one coded progressively is.
         var values: [UInt8] = []
         values.reserveCapacity(frequencies.count)
-        for length: Int in 1 ... 16 {
+        for length: Int in 1 ... 32 {
             for symbol: Int in 0 ..< 256 where codesize[symbol] == length {
                 values.append(.init(symbol))
             }
