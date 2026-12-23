@@ -160,6 +160,16 @@ void jpeg_accel_ycc_to_rgb_avx2(const uint16_t *JPEG_NONNULL interleaved,
                                 int32_t shift,
                                 uint8_t *JPEG_NONNULL rgb);
 
+/* The same conversion with each component in a row of its own: `count`
+ * samples of y, of cb and of cr. Byte for byte what the interleaved form
+ * writes for the same samples. */
+void jpeg_accel_ycc_planar_to_rgb_avx2(const uint16_t *JPEG_NONNULL y,
+                                       const uint16_t *JPEG_NONNULL cb,
+                                       const uint16_t *JPEG_NONNULL cr,
+                                       ptrdiff_t count,
+                                       int32_t shift,
+                                       uint8_t *JPEG_NONNULL rgb);
+
 void jpeg_accel_ycc_to_rgb_neon(const uint16_t *JPEG_NONNULL interleaved,
                                 ptrdiff_t count,
                                 int32_t shift,
