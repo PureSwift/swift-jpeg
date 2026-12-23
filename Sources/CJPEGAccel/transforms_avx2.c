@@ -359,7 +359,39 @@ void jpeg_accel_fdct8_quantize_avx2(const uint16_t *JPEG_NONNULL samples,
     }
 }
 
+TARGET_AVX2
+uint64_t jpeg_accel_nonzero_mask_avx2(const int16_t *JPEG_NONNULL block) {
+    const __m256i zero = _mm256_setzero_si256();
+
+    /* Sixteen coefficients to a register, each lane all ones where its
+     * coefficient is zero. */
+    const __m256i a = _mm256_cmpeq_epi16(
+        _mm256_loadu_si256((const __m256i *)(block)), zero);
+    const __m256i b = _mm256_cmpeq_epi16(
+        _mm256_loadu_si256((const __m256i *)(block + 16)), zero);
+    const __m256i c = _mm256_cmpeq_epi16(
+        _mm256_loadu_si256((const __m256i *)(block + 32)), zero);
+    const __m256i d = _mm256_cmpeq_epi16(
+        _mm256_loadu_si256((const __m256i *)(block + 48)), zero);
+
+    /* Narrow each lane to a byte so one movemask reads 32 of them. The pack
+     * interleaves its two operands by 128-bit half, so the quarters are put
+     * back in order before the mask is taken. */
+    const __m256i low = _mm256_permute4x64_epi64(_mm256_packs_epi16(a, b), 0xD8);
+    const __m256i high = _mm256_permute4x64_epi64(_mm256_packs_epi16(c, d), 0xD8);
+
+    const uint64_t zeros =
+        (uint64_t)(uint32_t)_mm256_movemask_epi8(low) |
+        (uint64_t)(uint32_t)_mm256_movemask_epi8(high) << 32;
+    return ~zeros;
+}
+
 #else
+
+uint64_t jpeg_accel_nonzero_mask_avx2(const int16_t *JPEG_NONNULL block) {
+    (void)block;
+    return 0;
+}
 
 void jpeg_accel_fdct8_quantize_avx2(const uint16_t *JPEG_NONNULL samples,
                                     intptr_t stride, int32_t precision,
