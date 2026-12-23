@@ -188,6 +188,46 @@ extension JPEG {
         public nonisolated(unsafe)
         static var dequantizeInverseTransform: DequantizeInverseTransform? = nil
 
+        /// Forward transforms 64 samples and quantizes them in one call.
+        ///
+        /// The encoding mirror of ``DequantizeInverseTransform``, and it reads
+        /// its block in place: eight rows of eight samples, `stride` apart,
+        /// so the plane itself is the source and nothing is staged first.
+        ///
+        /// `levels[i]` is the forward transform's coefficient `c`, quantized
+        /// as `sign(c) * (((|c| + addends[i]) * multipliers[i]) >> 32)` —
+        /// the engine's reciprocal quantizer with both tables 32 bits wide.
+        ///
+        /// -   Parameters:
+        ///     -   samples: The block's first sample.
+        ///     -   stride: The distance between rows, in samples.
+        ///     -   precision: The sample precision, in bits.
+        ///     -   multipliers: 64 reciprocal multipliers, row-major.
+        ///     -   addends: 64 rounding addends, row-major.
+        ///     -   levels: Where to write 64 quantized levels, row-major.
+        public typealias ForwardTransformQuantize = @convention(c) (
+            _ samples: UnsafePointer<UInt16>,
+            _ stride: Int,
+            _ precision: Int32,
+            _ multipliers: UnsafePointer<UInt32>,
+            _ addends: UnsafePointer<UInt32>,
+            _ levels: UnsafeMutablePointer<Int16>
+        ) -> Void
+
+        /// The fused transform-and-quantize in use, or nil for none.
+        ///
+        /// Optional for the reason ``dequantizeInverseTransform`` is: it names
+        /// two steps the engine performs separately, and fusing them pays
+        /// only when the arithmetic gets vector-cheap. The engine's quantizer
+        /// is a 64-bit multiply per coefficient that Swift does not vectorize,
+        /// so there is no portable twin, and nil means transform and quantize
+        /// in two steps as the engine always has.
+        ///
+        /// Used only for a table whose multipliers all fit 32 bits, which is
+        /// every table without a factor of 1 in it.
+        public nonisolated(unsafe)
+        static var forwardTransformQuantize: ForwardTransformQuantize? = nil
+
         /// A description of the installed kernels, for diagnostics.
         ///
         /// There is no way to tell from a decoded image which kernel produced
@@ -269,6 +309,7 @@ extension JPEG.Kernel {
         Self.forwardColorTransform = Self.portableForwardColor
         Self.upsamplePairs = nil
         Self.dequantizeInverseTransform = nil
+        Self.forwardTransformQuantize = nil
         Self.description = "portable"
     }
 }
