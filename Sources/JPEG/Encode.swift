@@ -309,8 +309,12 @@ extension JPEG.Data.Spectral {
         guard amplitude.category <= 15 else {
             throw .encoding(.coefficientOutOfRange(difference))
         }
-        try dc.encode(.init(truncatingIfNeeded: amplitude.category), to: &bits)
-        bits.write(amplitude.bits, count: amplitude.category)
+        try dc.encode(
+            .init(truncatingIfNeeded: amplitude.category),
+            amplitude: amplitude.bits,
+            count: amplitude.category,
+            to: &bits
+        )
 
         // AC coefficients go out as run-length and magnitude pairs along the
         // zigzag. A run of more than fifteen zeros needs an explicit ZRL for
@@ -378,11 +382,14 @@ extension JPEG.Data.Spectral {
                 guard amplitude.category <= 15 else {
                     throw .encoding(.coefficientOutOfRange(value))
                 }
+                // The code and its amplitude in one write. See
+                // `encode(_:amplitude:count:to:)` for why that is worth doing.
                 try ac.encode(
                     .init(truncatingIfNeeded: run << 4 | amplitude.category),
+                    amplitude: amplitude.bits,
+                    count: amplitude.category,
                     to: &bits
                 )
-                bits.write(amplitude.bits, count: amplitude.category)
             }
         }
 
