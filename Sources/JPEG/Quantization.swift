@@ -38,6 +38,19 @@ extension JPEG {
 
         return order
     }()
+
+    /// The inverse of ``zigzag``: the scan position of each row-major index.
+    ///
+    /// `unzigzag[zigzag[z]] == z`. Bytes, because the one loop that reads it
+    /// turns a row-major index into a shift amount and wants the table in a
+    /// single cache line.
+    static let unzigzag: [UInt8] = {
+        var positions: [UInt8] = .init(repeating: 0, count: 64)
+        for (z, index): (Int, Int) in JPEG.zigzag.enumerated() {
+            positions[index] = .init(z)
+        }
+        return positions
+    }()
 }
 
 extension JPEG.Table {
