@@ -266,6 +266,52 @@ extension JPEG {
         public nonisolated(unsafe)
         static var planarColorTransform: PlanarColorTransform? = nil
 
+        /// Converts packed 8-bit color to YCbCr samples, a component to a
+        /// row.
+        ///
+        /// ``ForwardColorTransform`` writing where the encoder wants the
+        /// samples. The planes of an image being encoded are separate, so the
+        /// interleaved form's output has to be taken apart again a sample at
+        /// a time.
+        ///
+        /// -   Parameters: As for ``ForwardColorTransform``, with `y`, `cb`
+        ///     and `cr` each taking `count` samples.
+        public typealias PlanarForwardColorTransform = @convention(c) (
+            _ pixels: UnsafePointer<UInt8>,
+            _ size: Int32,
+            _ red: Int32,
+            _ green: Int32,
+            _ blue: Int32,
+            _ count: Int,
+            _ y: UnsafeMutablePointer<UInt16>,
+            _ cb: UnsafeMutablePointer<UInt16>,
+            _ cr: UnsafeMutablePointer<UInt16>
+        ) -> Void
+
+        /// The planar encoding colour conversion in use, or nil for none.
+        ///
+        /// Nil means an encode from pixels goes through
+        /// ``forwardColorTransform`` and the interleaved tier. Must write
+        /// exactly the samples that one does.
+        public nonisolated(unsafe)
+        static var planarForwardColorTransform: PlanarForwardColorTransform? = nil
+
+        /// Averages 2×2 boxes of samples: `out[i]` is
+        /// `(above[2i] + above[2i + 1] + below[2i] + below[2i + 1] + 2) >> 2`.
+        ///
+        /// What chroma subsampling by two each way is. Samples must be below
+        /// `1 << 14`, which every precision the transform codes is.
+        public typealias BoxPairs = @convention(c) (
+            _ above: UnsafePointer<UInt16>,
+            _ below: UnsafePointer<UInt16>,
+            _ count: Int,
+            _ out: UnsafeMutablePointer<UInt16>
+        ) -> Void
+
+        /// The box filter in use, or nil for the engine's own loop.
+        public nonisolated(unsafe)
+        static var boxPairs: BoxPairs? = nil
+
         /// Reports which of a block's 64 coefficients are nonzero.
         ///
         /// Bit `i` of the result is set exactly when `block[i]` is not zero,
@@ -367,6 +413,8 @@ extension JPEG.Kernel {
         Self.forwardTransformQuantize = nil
         Self.nonzeroMask = nil
         Self.planarColorTransform = nil
+        Self.planarForwardColorTransform = nil
+        Self.boxPairs = nil
         Self.description = "portable"
     }
 }
