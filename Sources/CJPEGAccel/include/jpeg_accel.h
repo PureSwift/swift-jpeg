@@ -107,6 +107,28 @@ void jpeg_accel_fdct8_avx2(const uint16_t *JPEG_NONNULL samples,
                            int32_t precision,
                            int32_t *JPEG_NONNULL coefficients);
 
+/* 64 samples to 64 quantized levels, row-major — the forward transform and
+ * quantization in one call.
+ *
+ * The samples are read where they lie: eight rows of eight, `stride` samples
+ * apart, so a block is taken straight out of a plane without being copied to
+ * a scratch block first.
+ *
+ * `levels[i]` is the coefficient `jpeg_accel_fdct8_avx2` produces, quantized
+ * as `sign(c) * (((|c| + addends[i]) * multipliers[i]) >> 32)`. That is the
+ * engine's reciprocal quantizer, and the caller holds this to bit equality
+ * with it.
+ *
+ * Both tables are 32 bits wide, which is the one thing that narrows this
+ * against the engine's own: a factor of 1 has the multiplier 2^32 + 1, which
+ * does not fit. A table containing one is the caller's to keep away. */
+void jpeg_accel_fdct8_quantize_avx2(const uint16_t *JPEG_NONNULL samples,
+                                    intptr_t stride,
+                                    int32_t precision,
+                                    const uint32_t *JPEG_NONNULL multipliers,
+                                    const uint32_t *JPEG_NONNULL addends,
+                                    int16_t *JPEG_NONNULL levels);
+
 /* The same two, for AArch64. */
 void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
                            int32_t precision,
