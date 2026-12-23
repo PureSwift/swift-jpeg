@@ -97,20 +97,53 @@ extension JPEG.Data.Rectangular {
     /// load, the trade may go the other way — but it should be measured there
     /// rather than assumed from the miss count.
     public func subsampled() -> JPEG.Data.Planar<Format> {
-        let scale: JPEG.Component.Sampling = self.layout.scale
         let stride: Int = self.layout.planes.count
-
         let planes: [JPEG.Data.Planar<Format>.Plane] =
-            self.layout.planes.indices.map { plane in
-                let sampling: JPEG.Component.Sampling = self.layout.planes[plane].sampling
-                let blocks: (x: Int, y: Int) = self.layout.blocks(plane: plane)
+            self.values.withUnsafeBufferPointer { values in
+                self.layout.planes.indices.map { plane in
+                    Self.subsampled(
+                        plane: plane, of: self.layout,
+                        from: values.baseAddress! + plane,
+                        stride: stride, pitch: self.width * stride,
+                        width: self.width, height: self.height
+                    )
+                }
+            }
+        return .init(planes: planes, layout: self.layout, metadata: self.metadata)
+    }
+
+    /// Builds one plane of the subsampled image from full-resolution
+    /// samples `stride` apart, in rows `pitch` apart.
+    ///
+    /// The spacing is a parameter so that one implementation serves two
+    /// sources: an interleaved image, where a component is every third
+    /// sample, and a component held in a buffer of its own, where the stride
+    /// is one. Both get the same averages because both run this code.
+    static func subsampled(
+        plane: Int,
+        of layout: JPEG.Layout<Format>,
+        from source: UnsafePointer<UInt16>,
+        stride: Int,
+        pitch: Int,
+        width: Int,
+        height: Int
+    ) -> JPEG.Data.Planar<Format>.Plane {
+        let scale: JPEG.Component.Sampling = layout.scale
+        // Only for a component in a buffer of its own: the kernel reads
+        // adjacent samples. And only where a row sum fits its signed lanes.
+        let boxes: JPEG.Kernel.BoxPairs? =
+            stride == 1 && layout.format.precision <= 14 ? JPEG.Kernel.boxPairs : nil
+        do {
+            do {
+                let sampling: JPEG.Component.Sampling = layout.planes[plane].sampling
+                let blocks: (x: Int, y: Int) = layout.blocks(plane: plane)
                 var output: JPEG.Data.Planar<Format>.Plane = .init(
                     size: (x: blocks.x * 8, y: blocks.y * 8)
                 )
 
                 // The component's own resolution, before block padding. Samples
                 // beyond it repeat the edge.
-                let extent: (x: Int, y: Int) = self.layout.samples(plane: plane)
+                let extent: (x: Int, y: Int) = layout.samples(plane: plane)
 
                 // The horizontal box for each output column, and the clamped
                 // source index of each sample in it. Both depend only on x, and
@@ -125,8 +158,8 @@ extension JPEG.Data.Rectangular {
                     let x0: Int = column * scale.x / sampling.x
                     let x1: Int = Swift.max(x0 + 1, (column + 1) * scale.x / sampling.x)
                     spans.append((
-                        start: Swift.min(x0, self.width - 1),
-                        end: Swift.min(Swift.max(x1, x0 + 1), self.width)
+                        start: Swift.min(x0, width - 1),
+                        end: Swift.min(Swift.max(x1, x0 + 1), width)
                     ))
                 }
 
@@ -151,16 +184,16 @@ extension JPEG.Data.Rectangular {
                     prefix += 1
                 }
 
-                self.values.withUnsafeBufferPointer { values in
+                do {
                     output.withUnsafeMutableSamples { samples in
                         for y: Int in 0 ..< size.y {
                             let row: Int = Swift.min(y, extent.y - 1)
                             let y0: Int = Swift.min(
-                                row * scale.y / sampling.y, self.height - 1
+                                row * scale.y / sampling.y, height - 1
                             )
                             let y1: Int = Swift.min(
                                 Swift.max((row + 1) * scale.y / sampling.y, y0 + 1),
-                                self.height
+                                height
                             )
 
                             let base: Int = y * size.x
@@ -185,7 +218,7 @@ extension JPEG.Data.Rectangular {
                                 // that the instruction count keeps falling and
                                 // the wall clock does not.
                                 var source: UnsafePointer<UInt16> =
-                                    values.baseAddress! + (y0 * self.width * stride + plane)
+                                    source + y0 * pitch
                                 var destination: UnsafeMutablePointer<UInt16> =
                                     samples.baseAddress! + base
                                 while x + 8 <= prefix {
@@ -207,6 +240,14 @@ extension JPEG.Data.Rectangular {
                                     source += stride
                                     x += 1
                                 }
+                            } else if uniform == 2, y1 - y0 == 2,
+                                      let boxes: JPEG.Kernel.BoxPairs = boxes
+                            {
+                                // The same boxes as the loop below, by the
+                                // kernel.
+                                let above: UnsafePointer<UInt16> = source + y0 * pitch
+                                boxes(above, above + pitch, prefix, samples.baseAddress! + base)
+                                x = prefix
                             } else if uniform == 2, y1 - y0 == 2 {
                                 // A 2x2 box: the chroma planes of a 4:2:0
                                 // image, which is the overwhelming majority of
@@ -229,8 +270,8 @@ extension JPEG.Data.Rectangular {
                                 // decoder, whose bodies are a load and a store,
                                 // wanted eight.
                                 var above: UnsafePointer<UInt16> =
-                                    values.baseAddress! + (y0 * self.width * stride + plane)
-                                var below: UnsafePointer<UInt16> = above + self.width * stride
+                                    source + y0 * pitch
+                                var below: UnsafePointer<UInt16> = above + pitch
                                 var out: UnsafeMutablePointer<UInt16> = samples.baseAddress! + base
                                 let step: Int = 2 * stride
 
@@ -270,10 +311,10 @@ extension JPEG.Data.Rectangular {
                                 var total: Int = 0
                                 var count: Int = 0
                                 for sy: Int in y0 ..< y1 {
-                                    let offset: Int = sy * self.width
+                                    let offset: Int = sy * pitch
                                     for sx: Int in span.start ..< span.end {
                                         total += .init(
-                                            values[(offset + sx) * stride + plane]
+                                            source[offset + sx * stride]
                                         )
                                         count += 1
                                     }
@@ -290,8 +331,7 @@ extension JPEG.Data.Rectangular {
 
                 return output
             }
-
-        return .init(planes: planes, layout: self.layout, metadata: self.metadata)
+        }
     }
 }
 
