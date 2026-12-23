@@ -304,7 +304,7 @@ extension JPEG {
         as format: PixelFormat = .rgb,
         scale: Int = 8
     ) throws(JPEG.Failure) -> Image {
-        let samples: JPEG.Data.Rectangular<JPEG.Common> = try Self.samples(bytes, scale: scale)
+        let samples: JPEG.Decoded = try Self.samples(bytes, scale: scale)
         let stride: Int = samples.width * format.size
         let count: Int = stride * samples.height
 
@@ -359,7 +359,7 @@ extension JPEG {
         into buffer: UnsafeMutableRawBufferPointer,
         stride: Int
     ) throws(JPEG.Failure) -> (width: Int, height: Int, metadata: [JPEG.Metadata]) {
-        let samples: JPEG.Data.Rectangular<JPEG.Common> = try Self.samples(bytes, scale: scale)
+        let samples: JPEG.Decoded = try Self.samples(bytes, scale: scale)
         precondition(stride >= samples.width * format.size)
         precondition(
             buffer.count >= stride * (samples.height - 1) + samples.width * format.size
@@ -398,12 +398,191 @@ extension JPEG {
     private static func samples(
         _ bytes: [UInt8],
         scale: Int
-    ) throws(JPEG.Failure) -> JPEG.Data.Rectangular<JPEG.Common> {
+    ) throws(JPEG.Failure) -> JPEG.Decoded {
         precondition(1 ... 8 ~= scale)
         if case .lossless = try Self.inspect(bytes).process {
-            return try JPEG.Data.Lossless<JPEG.Common>.decompress(bytes).rectangular()
+            return .samples(try JPEG.Data.Lossless<JPEG.Common>.decompress(bytes).rectangular())
         }
-        return try JPEG.Data.Spectral<JPEG.Common>.decompress(bytes).rectangular(scale: scale)
+        let planar: JPEG.Data.Planar<JPEG.Common> =
+            try JPEG.Data.Spectral<JPEG.Common>.decompress(bytes).decomposed(scale: scale)
+        // Read once for the image, like every other kernel.
+        if  case .ycc = planar.layout.format, planar.planes.count == 3,
+            let kernel: JPEG.Kernel.PlanarColorTransform = JPEG.Kernel.planarColorTransform
+        {
+            return .planes(planar, kernel)
+        }
+        return .samples(planar.interleaved())
+    }
+}
+
+extension JPEG {
+    /// A decoded image on its way to pixels, in whichever tier it stopped.
+    ///
+    /// A YCbCr image stops at its planes when there is a kernel that
+    /// converts from them, which skips the interleaved tier: six bytes a
+    /// pixel written a sample at a time and read back once. Everything else
+    /// — and everything, when no such kernel is installed — is interleaved
+    /// as before.
+    enum Decoded {
+        case planes(JPEG.Data.Planar<JPEG.Common>, JPEG.Kernel.PlanarColorTransform)
+        case samples(JPEG.Data.Rectangular<JPEG.Common>)
+
+        var width: Int {
+            switch self {
+            case .planes(let planar, _):    return planar.layout.width
+            case .samples(let samples):     return samples.width
+            }
+        }
+
+        var height: Int {
+            switch self {
+            case .planes(let planar, _):    return planar.layout.height
+            case .samples(let samples):     return samples.height
+            }
+        }
+
+        var metadata: [JPEG.Metadata] {
+            switch self {
+            case .planes(let planar, _):    return planar.metadata
+            case .samples(let samples):     return samples.metadata
+            }
+        }
+
+        func write(
+            as format: JPEG.PixelFormat,
+            into output: UnsafeMutablePointer<UInt8>,
+            stride: Int
+        ) {
+            switch self {
+            case .planes(let planar, let kernel):
+                planar.write(as: format, into: output, stride: stride, kernel: kernel)
+            case .samples(let samples):
+                samples.write(as: format, into: output, stride: stride)
+            }
+        }
+    }
+}
+
+extension JPEG.Data.Planar where Format == JPEG.Common {
+    /// Writes a three-plane YCbCr image as packed pixels, without
+    /// interleaving it first.
+    ///
+    /// The bytes ``JPEG/Data/Rectangular/write(as:into:stride:)`` writes for
+    /// `self.interleaved()`, and the tests hold it to that. Two things make
+    /// it so. A plane below full resolution is brought up to it by the same
+    /// code that interleaving runs, writing to a buffer of its own instead of
+    /// every third element of a shared one. And the kernel is required to
+    /// agree with the interleaved one byte for byte.
+    ///
+    /// A plane already at full resolution is read where it lies. That is
+    /// the luma plane of every image and all three of an unsubsampled one,
+    /// which then allocates nothing here at all.
+    func write(
+        as format: JPEG.PixelFormat,
+        into output: UnsafeMutablePointer<UInt8>,
+        stride: Int,
+        kernel: JPEG.Kernel.PlanarColorTransform
+    ) {
+        let width: Int = self.layout.width
+        let height: Int = self.layout.height
+        let scale: Int = self.layout.format.precision - 8
+
+        // Gray wants luma and nothing else, so the chroma planes are never
+        // brought up to size for it.
+        let needed: Range<Int> = format.isGray ? 0 ..< 1 : 0 ..< 3
+        var raised: [[UInt16]] = .init(repeating: [], count: 3)
+        for plane: Int in needed where !self.isFullResolution(plane: plane) {
+            raised[plane] = .init(unsafeUninitializedCapacity: width * height) {
+                buffer, initialized in
+                self.fill(
+                    plane: plane, into: buffer, width: width, height: height,
+                    stride: 1, pitch: width, offset: 0
+                )
+                initialized = width * height
+            }
+        }
+
+        /// Runs `body` on a plane's first sample and the distance between
+        /// its rows.
+        func with(_ plane: Int, _ body: (UnsafePointer<UInt16>, Int) -> Void) {
+            if self.isFullResolution(plane: plane) {
+                let pitch: Int = self.planes[plane].size.x
+                self.planes[plane].withUnsafeSamples { body($0.baseAddress!, pitch) }
+            } else {
+                raised[plane].withUnsafeBufferPointer { body($0.baseAddress!, width) }
+            }
+        }
+
+        guard width > 0, height > 0 else {
+            return
+        }
+
+        if format.isGray {
+            with(0) { (luma: UnsafePointer<UInt16>, pitch: Int) in
+                for y: Int in 0 ..< height {
+                    let row: UnsafePointer<UInt16> = luma + y * pitch
+                    let pixels: UnsafeMutablePointer<UInt8> = output + y * stride
+                    for x: Int in 0 ..< width {
+                        pixels[x] = JPEG.YCbCr.narrow(row[x], by: scale)
+                    }
+                }
+            }
+            return
+        }
+
+        let size: Int = format.size
+        let red: Int = format.red
+        let green: Int = format.green
+        let blue: Int = format.blue
+        let alpha: Int? = format.alpha
+        let packed: Bool = format.isPackedRGB
+
+        with(0) { (luma: UnsafePointer<UInt16>, lumaPitch: Int) in
+            with(1) { (cb: UnsafePointer<UInt16>, cbPitch: Int) in
+                with(2) { (cr: UnsafePointer<UInt16>, crPitch: Int) in
+                    if packed {
+                        for y: Int in 0 ..< height {
+                            kernel(
+                                luma + y * lumaPitch, cb + y * cbPitch, cr + y * crPitch,
+                                width, .init(scale), output + y * stride
+                            )
+                        }
+                        return
+                    }
+
+                    // Any other layout goes through a row of RGB and is
+                    // spread from there, exactly as the interleaved writer
+                    // does it.
+                    withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 3 * width) {
+                        scratch in
+                        let rgb: UnsafeMutablePointer<UInt8> = scratch.baseAddress!
+                        for y: Int in 0 ..< height {
+                            kernel(
+                                luma + y * lumaPitch, cb + y * cbPitch, cr + y * crPitch,
+                                width, .init(scale), rgb
+                            )
+                            var pixel: UnsafeMutablePointer<UInt8> = output + y * stride
+                            if let alpha: Int = alpha {
+                                for x: Int in 0 ..< width {
+                                    pixel[red] = rgb[3 * x]
+                                    pixel[green] = rgb[3 * x + 1]
+                                    pixel[blue] = rgb[3 * x + 2]
+                                    pixel[alpha] = 0xFF
+                                    pixel += size
+                                }
+                            } else {
+                                for x: Int in 0 ..< width {
+                                    pixel[red] = rgb[3 * x]
+                                    pixel[green] = rgb[3 * x + 1]
+                                    pixel[blue] = rgb[3 * x + 2]
+                                    pixel += size
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
