@@ -99,6 +99,53 @@ public func tj3Compress8(
     let lossless: Bool = instance.parameter(TJPARAM_LOSSLESS) != 0
 
     do {
+        // The common case goes to the engine's own entry point, which
+        // converts with the vector kernels and skips the interleaved image
+        // this function otherwise builds. It writes the same file: the
+        // layout, tables and options below are the ones it uses.
+        //
+        // Not taken for gray, which has no colour to convert; for lossless;
+        // or for a sampling the engine's options have no name for.
+        let direct: JPEG.Subsampling?
+        switch (sampling.luma.x, sampling.luma.y) {
+        case (1, 1):    direct = .s444
+        case (2, 1):    direct = .s422
+        case (2, 2):    direct = .s420
+        default:        direct = nil
+        }
+        if !gray, !lossless, let direct: JPEG.Subsampling = direct {
+            // Restart intervals as below: rows win over blocks.
+            let rows: Int32 = instance.parameter(TJPARAM_RESTARTROWS)
+            let blocks: Int32 = instance.parameter(TJPARAM_RESTARTBLOCKS)
+            let across: Int =
+                (.init(width) + 8 * sampling.luma.x - 1) / (8 * sampling.luma.x)
+
+            var encoded: [UInt8] = []
+            try JPEG.encode(
+                pixels: .init(
+                    start: srcBuf,
+                    count: stride * (.init(height) - 1) + .init(width) * format.size
+                ),
+                width: .init(width),
+                height: .init(height),
+                stride: stride,
+                format: .init(
+                    size: format.size, red: format.red, green: format.green,
+                    blue: format.blue, alpha: format.alpha
+                ),
+                options: .init(
+                    quality: .init(quality),
+                    subsampling: direct,
+                    progressive: instance.parameter(TJPARAM_PROGRESSIVE) != 0,
+                    arithmetic: instance.parameter(TJPARAM_ARITHMETIC) != 0,
+                    restartInterval: rows > 0 ? .init(rows) * across : .init(blocks),
+                    metadata: instance.compressionMetadata
+                ),
+                stream: &encoded
+            )
+            return instance.deliver(encoded, jpegBuf, jpegSize)
+        }
+
         let layout: JPEG.Layout<JPEG.Common> = try .init(
             format: gray
                 ? .y(1, precision: 8)
@@ -203,18 +250,31 @@ public func tj3Compress8(
         )
         }
 
+        return instance.deliver(encoded, jpegBuf, jpegSize)
+    } catch {
+        return instance.fail(error)
+    }
+}
+
+extension Instance {
+    /// Hands a finished JPEG to the caller, in their buffer or a new one.
+    func deliver(
+        _ encoded: [UInt8],
+        _ jpegBuf: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
+        _ jpegSize: UnsafeMutablePointer<Int>
+    ) -> Int32 {
         // With NOREALLOC the caller owns the buffer and it must not be
         // replaced; without it we allocate one they will free with tj3Free.
-        if instance.parameter(TJPARAM_NOREALLOC) != 0, let destination = jpegBuf.pointee {
+        if self.parameter(TJPARAM_NOREALLOC) != 0, let destination = jpegBuf.pointee {
             guard encoded.count <= jpegSize.pointee else {
-                return instance.fail(
+                return self.fail(
                     "buffer of \(jpegSize.pointee) bytes is too small for \(encoded.count)"
                 )
             }
             destination.update(from: encoded, count: encoded.count)
         } else {
             guard let allocation: UnsafeMutableRawPointer = tj3Alloc(encoded.count) else {
-                return instance.fail("could not allocate \(encoded.count) bytes")
+                return self.fail("could not allocate \(encoded.count) bytes")
             }
             let destination: UnsafeMutablePointer<UInt8> =
                 allocation.bindMemory(to: UInt8.self, capacity: encoded.count)
@@ -224,7 +284,5 @@ public func tj3Compress8(
 
         jpegSize.pointee = encoded.count
         return 0
-    } catch {
-        return instance.fail(error)
     }
 }
