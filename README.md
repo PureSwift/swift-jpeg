@@ -100,6 +100,26 @@ var encoded: [UInt8] = []
 try image.compress(stream: &encoded, quality: 85)
 ```
 
+When what you have is a buffer of pixels, or what you want is one, there is a
+call for each direction that takes bytes and gives bytes. The engine still does
+no file I/O; reading and writing the file stays with you:
+
+```swift
+let image: JPEG.Image = try JPEG.decode(bytes, as: .bgra)
+// image.width, image.height, image.stride, image.pixels
+
+let info: JPEG.Info = try JPEG.inspect(bytes)   // size and sampling, no decode
+
+let encoded: [UInt8] = try JPEG.encode(
+    image, options: .init(quality: 85, subsampling: .s420)
+)
+```
+
+The pixel format is a parameter both ways — `rgb`, `bgr`, `rgba`, `bgra`,
+`argb`, `abgr` or `gray` — and `decode` has a form that writes into a buffer you
+own at a row stride you choose. `scale: 1 ... 8` decodes at that many eighths of
+the size.
+
 Stopping at an earlier tier gives you the coefficients or the unsampled planes
 instead:
 
@@ -291,6 +311,33 @@ entropy coding above all, which is inherently serial — is untouched. The
 end-to-end encode figure moves least because the benchmark's encoder is handed
 YCbCr samples and so never calls the colour kernel at all; through the C ABI,
 where the caller hands over pixels, that kernel is worth another 8 ms.
+
+Through `JPEG.decode` and `JPEG.encode`, pixels in and pixels out, a 1024×1024
+image on the same AVX2 machine now measures:
+
+| | decode | | encode | |
+| --- | --- | --- | --- | --- |
+| 4:2:0 | 0.0100 s | 104 Mpixel/s | 0.0103 s | 102 Mpixel/s |
+| 4:4:4 | 0.0154 s | 68 Mpixel/s | 0.0188 s | 56 Mpixel/s |
+| gray | 0.0084 s | 126 Mpixel/s | 0.0089 s | 118 Mpixel/s |
+| progressive 4:2:0 | 0.0325 s | 32 Mpixel/s | 0.1228 s | 8.5 Mpixel/s |
+
+`swift run -c release jpeg-benchmark --pixels` reproduces it. These are not
+comparable with the first table: that one goes through the C ABI and was taken
+before the work described here, and libjpeg-turbo has not been measured again
+beside these. The progressive encode figure is as slow as it looks; nothing has
+been done for it yet.
+
+What moved these is less the kernels than what sits between them. An image used
+to pass through an interleaved tier in both directions, six bytes a pixel
+written one sample at a time, only for the next stage to take it apart again;
+with the planar kernels installed a YCbCr image now goes between its planes and
+the caller's pixels directly. In the entropy encoder a Huffman code and the
+amplitude after it are written as one field, the writer's state stays in
+registers for the length of a block, and the nonzero coefficients of a block
+are found by a vector compare instead of 63 tests. Quantization is fused with
+the forward transform. Each of those writes the same bytes as before, and is
+held to that by a test.
 
 The kernels are bit-exact against the portable ones. The transforms are checked
 over 8192 blocks in each direction, and the two colour kernels exhaustively —
