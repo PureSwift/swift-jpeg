@@ -254,4 +254,29 @@ void jpeg_accel_upsample_pairs_avx2(const uint16_t *JPEG_NONNULL above,
                                     int32_t v1,
                                     uint16_t *JPEG_NONNULL out);
 
+/* Eight-bit forms, for an image decoded a band at a time.
+ *
+ * `jpeg_accel_dequantize_idct8_bytes_avx2` writes eight rows of eight bytes,
+ * `stride` apart. `jpeg_accel_upsample_pairs_bytes_avx2` has the contract of
+ * `jpeg_accel_upsample_pairs_avx2`, on bytes. `jpeg_accel_ycc_rows_to_rgb_avx2`
+ * reads exactly `count` samples of each run and writes exactly `3 * count`
+ * bytes. */
+void jpeg_accel_dequantize_idct8_bytes_avx2(const int16_t *JPEG_NONNULL levels,
+                                            const uint16_t *JPEG_NONNULL factors,
+                                            uint8_t *JPEG_NONNULL rows,
+                                            ptrdiff_t stride);
+
+void jpeg_accel_upsample_pairs_bytes_avx2(const uint8_t *JPEG_NONNULL above,
+                                          const uint8_t *JPEG_NONNULL below,
+                                          ptrdiff_t pairs,
+                                          int32_t v0,
+                                          int32_t v1,
+                                          uint8_t *JPEG_NONNULL out);
+
+void jpeg_accel_ycc_rows_to_rgb_avx2(const uint8_t *JPEG_NONNULL y,
+                                     const uint8_t *JPEG_NONNULL cb,
+                                     const uint8_t *JPEG_NONNULL cr,
+                                     ptrdiff_t count,
+                                     uint8_t *JPEG_NONNULL rgb);
+
 #endif
