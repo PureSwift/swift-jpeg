@@ -138,21 +138,29 @@ extension JPEG.Data.Spectral {
     /// The successful attempt's output is kept rather than discarded, so the
     /// common case — an image the standard tables handle — encodes exactly
     /// once. Only an image that needs optimal tables pays for a second pass.
+    ///
+    /// `optimize` asks for the built tables outright. The trial is skipped
+    /// then, since its output would be thrown away whether it succeeded or
+    /// not, so an optimized encode costs the same two passes a forced one
+    /// does and not three.
     func coded(
         given tables: JPEG.Tables,
         scan: JPEG.Header.Scan,
-        restartInterval: Int
+        restartInterval: Int,
+        optimize: Bool = false
     ) throws(JPEG.Failure) -> (tables: JPEG.Tables, ecs: [UInt8]) {
-        do {
-            return (
-                tables,
-                try self.encode(
-                    scan: scan, encoders: .init(tables), restartInterval: restartInterval
+        if !optimize {
+            do {
+                return (
+                    tables,
+                    try self.encode(
+                        scan: scan, encoders: .init(tables), restartInterval: restartInterval
+                    )
                 )
-            )
-        } catch JPEG.Failure.encoding(.unencodableSymbol) {
-            // Fall through and build tables that cover whatever this image
-            // actually produces.
+            } catch JPEG.Failure.encoding(.unencodableSymbol) {
+                // Fall through and build tables that cover whatever this image
+                // actually produces.
+            }
         }
 
         let counting = JPEG.Encoders.counting(like: tables)
@@ -208,6 +216,10 @@ extension JPEG.Data.Spectral {
     ///     -   tables: The Huffman tables to code with. Every slot the scan
     ///         names must be present.
     ///     -   restartInterval: MCUs between restart markers, or 0 for none.
+    ///     -   optimize: Whether to replace `tables` with ones built from this
+    ///         image's own symbol statistics. Only a sequential Huffman image
+    ///         has a use for it: a progressive one builds its tables per scan
+    ///         regardless, and an arithmetic one has none.
     ///     -   metadata: Extra segments to write after the JFIF header, in
     ///         order, following whatever the image itself carries. The codec
     ///         neither reads nor validates any of them.
@@ -215,6 +227,7 @@ extension JPEG.Data.Spectral {
         stream: inout Destination,
         tables: JPEG.Tables,
         restartInterval: Int = 0,
+        optimize: Bool = false,
         metadata: [JPEG.Metadata] = []
     ) throws(JPEG.Failure) where Destination: JPEG.Bytestream.Destination {
         let frame: JPEG.Header.Frame = try self.frame()
@@ -229,7 +242,10 @@ extension JPEG.Data.Spectral {
         }
         let coded: (tables: JPEG.Tables, ecs: [UInt8]) = deferred
             ? (tables, [])
-            : try self.coded(given: tables, scan: scan, restartInterval: restartInterval)
+            : try self.coded(
+                given: tables, scan: scan, restartInterval: restartInterval,
+                optimize: optimize
+            )
         let tables: JPEG.Tables = coded.tables
 
         try stream.format(marker: .start)
@@ -382,6 +398,7 @@ extension JPEG.Data.Planar {
         restartInterval: Int = 0,
         progressive: Bool = false,
         arithmetic: Bool = false,
+        optimize: Bool = false,
         metadata: [JPEG.Metadata] = []
     ) throws(JPEG.Failure) where Destination: JPEG.Bytestream.Destination {
         let precision: Int = self.layout.format.precision
@@ -418,6 +435,7 @@ extension JPEG.Data.Planar {
             stream: &stream,
             tables: tables,
             restartInterval: restartInterval,
+            optimize: optimize,
             metadata: metadata
         )
     }
@@ -433,12 +451,16 @@ extension JPEG.Data.Rectangular {
     /// -   Parameters:
     ///     -   quality: A rating from 1 through 100, on the IJG curve.
     ///     -   restartInterval: MCUs between restart markers, or 0 for none.
+    ///     -   optimize: Whether to build the Huffman tables from the image
+    ///         instead of using the Annex K ones. Smaller output for a second
+    ///         pass over the coefficients.
     public func compress<Destination>(
         stream: inout Destination,
         quality: Int = 85,
         restartInterval: Int = 0,
         progressive: Bool = false,
         arithmetic: Bool = false,
+        optimize: Bool = false,
         metadata: [JPEG.Metadata] = []
     ) throws(JPEG.Failure) where Destination: JPEG.Bytestream.Destination {
         let precision: Int = self.layout.format.precision
@@ -480,7 +502,7 @@ extension JPEG.Data.Rectangular {
             process: process,
             width: self.width,
             height: self.height,
-            sampling: self.layout.planes.map(\.sampling),
+            sampling: self.layout.planes.map { $0.sampling },
             selectors: self.layout.planes.indices.map { .init($0 == 0 ? 0 : 1) }
         )
 
@@ -490,6 +512,7 @@ extension JPEG.Data.Rectangular {
             stream: &stream,
             tables: tables,
             restartInterval: restartInterval,
+            optimize: optimize,
             metadata: metadata
         )
     }
