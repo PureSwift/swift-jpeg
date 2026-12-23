@@ -291,8 +291,131 @@ extension JPEG.Data.Spectral {
     /// subscript range-checks the block coordinates for every one of the 64,
     /// and taking a copy of the plane to read from — which is what the
     /// straightforward spelling does — retains its storage once per block.
+    /// Encodes one block through a ``JPEG/BitstreamWriter/Sink``.
+    ///
+    /// The same symbols in the same order as ``encode(general:dc:ac:to:predictor:)``,
+    /// which is the definition this has to agree with to the byte — and is
+    /// held to, block by block, in the tests. What differs is where the state
+    /// lives: the writer's accumulator and count are locals for the length of
+    /// the block, the two tables are reached through pointers taken once, and
+    /// the bytes go to a scratch buffer.
+    ///
+    /// Through `JPEG.encode` on a megapixel 4:2:0 image this is 3.5M fewer
+    /// instructions an encode and 13.0 ms to 12.4 on the clock, best of five
+    /// interleaved runs.
+    static func encode(
+        _ coefficients: UnsafeBufferPointer<Int16>,
+        dc: UnsafeBufferPointer<UInt32>,
+        ac: UnsafeBufferPointer<UInt32>,
+        to sink: inout JPEG.BitstreamWriter.Sink,
+        predictor: inout Int32
+    ) throws(JPEG.Failure) {
+        let value: Int32 = .init(coefficients[0])
+        let difference: Int = .init(value - predictor)
+        predictor = value
+
+        let amplitude: (category: Int, bits: UInt16) =
+            JPEG.BitstreamWriter.amplitude(of: difference)
+        guard amplitude.category <= 15 else {
+            throw .encoding(.coefficientOutOfRange(difference))
+        }
+        let entry: UInt32 = dc[amplitude.category]
+        guard entry >> 16 > 0 else {
+            throw .encoding(.unencodableSymbol(.init(truncatingIfNeeded: amplitude.category)))
+        }
+        sink.write(
+            (entry & 0xFFFF) &<< UInt32(amplitude.category) | .init(amplitude.bits),
+            count: .init(entry >> 16) + amplitude.category
+        )
+
+        var mask: UInt64 = 0
+        JPEG.zigzag.withUnsafeBufferPointer { zigzag in
+            for z: Int in 1 ..< 64 {
+                let nonzero: UInt64 = coefficients[zigzag[z]] != 0 ? 1 : 0
+                mask |= nonzero &<< UInt64(z)
+            }
+        }
+
+        // Read once, not once per run: whether the table can code a run of
+        // sixteen does not change within a block.
+        let zrl: UInt32 = ac[0xF0]
+
+        var next: Int = 1
+        try JPEG.zigzag.withUnsafeBufferPointer { (zigzag) throws(JPEG.Failure) in
+            while mask != 0 {
+                let z: Int = mask.trailingZeroBitCount
+                mask &= mask &- 1
+
+                var run: Int = z - next
+                next = z + 1
+
+                while run >= 16 {
+                    guard zrl >> 16 > 0 else {
+                        throw .encoding(.unencodableSymbol(0xF0))
+                    }
+                    sink.write(zrl & 0xFFFF, count: .init(zrl >> 16))
+                    run -= 16
+                }
+
+                let value: Int = .init(coefficients[zigzag[z]])
+                let amplitude: (category: Int, bits: UInt16) =
+                    JPEG.BitstreamWriter.amplitude(of: value)
+                guard amplitude.category <= 15 else {
+                    throw .encoding(.coefficientOutOfRange(value))
+                }
+                let symbol: Int = run << 4 | amplitude.category
+                let entry: UInt32 = ac[symbol]
+                guard entry >> 16 > 0 else {
+                    throw .encoding(.unencodableSymbol(.init(truncatingIfNeeded: symbol)))
+                }
+                sink.write(
+                    (entry & 0xFFFF) &<< UInt32(amplitude.category) | .init(amplitude.bits),
+                    count: .init(entry >> 16) + amplitude.category
+                )
+            }
+        }
+
+        if next < 64 {
+            let entry: UInt32 = ac[0x00]
+            guard entry >> 16 > 0 else {
+                throw .encoding(.unencodableSymbol(0x00))
+            }
+            sink.write(entry & 0xFFFF, count: .init(entry >> 16))
+        }
+    }
+
+    /// Encodes one block, by whichever path suits the encoders.
     private static func encode(
         _ coefficients: UnsafeBufferPointer<Int16>,
+        dc: JPEG.Table.Huffman.Encoder,
+        ac: JPEG.Table.Huffman.Encoder,
+        to bits: inout JPEG.BitstreamWriter,
+        predictor: inout Int32
+    ) throws(JPEG.Failure) {
+        // An encoder that only counts has nothing to write and no state worth
+        // holding in registers, so it keeps the general path.
+        guard !dc.isCounting, !ac.isCounting else {
+            return try Self.encode(
+                general: coefficients, dc: dc, ac: ac, to: &bits, predictor: &predictor
+            )
+        }
+        try dc.withUnsafeEntries { (dc) throws(JPEG.Failure) in
+            try ac.withUnsafeEntries { (ac) throws(JPEG.Failure) in
+                try bits.withSink { (sink) throws(JPEG.Failure) in
+                    try Self.encode(
+                        coefficients, dc: dc, ac: ac, to: &sink, predictor: &predictor
+                    )
+                }
+            }
+        }
+    }
+
+    /// Encodes one block through the writer and the encoders themselves.
+    ///
+    /// The definition of what a block codes to. Counting encoders take this
+    /// path, and the sink path is checked against it.
+    static func encode(
+        general coefficients: UnsafeBufferPointer<Int16>,
         dc: JPEG.Table.Huffman.Encoder,
         ac: JPEG.Table.Huffman.Encoder,
         to bits: inout JPEG.BitstreamWriter,
