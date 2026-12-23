@@ -174,4 +174,58 @@ struct HuffmanTests {
         }
         #expect(failure?.stage == JPEG.EncodingError.namespace)
     }
+
+    /// Statistics skewed enough that an unconstrained code would run past
+    /// sixteen bits still have to produce a table, with every symbol in it.
+    ///
+    /// Each frequency is double the one before, which is the worst case for
+    /// depth: every merge joins the running total to the next symbol alone,
+    /// so thirty symbols make a tree thirty levels deep. The construction
+    /// then has to push fourteen levels of it back under the limit, and the
+    /// symbols that were down there must come back with codes.
+    ///
+    /// Doubling and not a Fibonacci sequence, which looks like the same idea
+    /// and is not: with the reserved symbol's count of one added, a Fibonacci
+    /// sequence builds two trees in alternation and reaches only half the
+    /// depth, comfortably inside sixteen bits. Written that way first, this
+    /// test passed with the defect it is here for still in place.
+    ///
+    /// No fixture reaches this — they are 133×101, and it takes on the order
+    /// of a megapixel for the rarest symbol to be rare enough. It was found by
+    /// encoding one progressively, which failed outright.
+    @Test
+    func limitsOverlongCodesWithoutLosingSymbols() throws {
+        var frequencies: [Int] = .init(repeating: 0, count: 256)
+        for symbol: Int in 0 ..< 30 {
+            // Spread across the byte range, so nothing depends on the symbols
+            // being the first thirty.
+            frequencies[symbol * 8 + 3] = 1 << symbol
+        }
+
+        let table: JPEG.Table.Huffman = try .optimal(
+            frequencies: frequencies, target: 0, class: .ac
+        )
+        let encoder: JPEG.Table.Huffman.Encoder = table.encoder()
+
+        var bits: JPEG.BitstreamWriter = .init()
+        var written: [UInt8] = []
+        for symbol: Int in 0 ..< 256 {
+            let coded: Bool = encoder.encodes(.init(symbol))
+            #expect(coded == (frequencies[symbol] > 0), "symbol \(symbol)")
+            if coded {
+                try encoder.encode(.init(symbol), to: &bits)
+                written.append(.init(symbol))
+            }
+        }
+        #expect(written.count == 30)
+
+        // Decodable, and as the symbols that went in: a table can hold every
+        // symbol and still have dealt the codes out to the wrong ones.
+        var reader: JPEG.Bitstream = .init(bits.finish())
+        var read: [UInt8] = []
+        for _: UInt8 in written {
+            read.append(try table.symbol(from: &reader))
+        }
+        #expect(read == written)
+    }
 }
