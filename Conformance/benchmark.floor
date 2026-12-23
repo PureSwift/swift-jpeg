@@ -1,0 +1,20 @@
+# benchmark.floor - ratios this library has already reached
+#
+# One line per case: architecture, sampling, direction, and this library's
+# speed as a fraction of libjpeg-turbo's, as benchmark.sh measures it.
+# benchmark.sh fails when a measured ratio falls below 85% of the figure
+# here; the slack is for noise, which on a shared runner is real even for a
+# ratio.
+#
+# Raise a figure when CI has shown the new one more than once. Never lower
+# one to make a run pass: that is the regression the file exists to catch.
+
+x86_64  4:2:0 decode 0.25
+x86_64  4:2:0 encode 0.35
+x86_64  4:4:4 decode 0.23
+x86_64  4:4:4 encode 0.32
+
+aarch64 4:2:0 decode 0.27
+aarch64 4:2:0 encode 0.30
+aarch64 4:4:4 decode 0.27
+aarch64 4:4:4 encode 0.24
