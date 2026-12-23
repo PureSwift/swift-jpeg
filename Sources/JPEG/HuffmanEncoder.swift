@@ -126,3 +126,40 @@ extension JPEG.Table.Quantization {
         return data
     }
 }
+
+extension JPEG.Table.Huffman.Encoder {
+    /// Writes the code for `symbol` and the amplitude bits that follow it, as
+    /// one write.
+    ///
+    /// Every coefficient is a code and then an amplitude, and written
+    /// separately each is a shift into the accumulator and a test of whether
+    /// it has filled. The accumulator is the one value every write depends on
+    /// the last through, so the two writes are two links in a chain that
+    /// nothing else in the encoder can overlap with; joined, they are one.
+    ///
+    /// -   Parameters:
+    ///     -   amplitude: The amplitude bits, with none set above `count`.
+    ///     -   count: How many amplitude bits there are, at most 15.
+    @inline(__always)
+    func encode(
+        _ symbol: UInt8,
+        amplitude: UInt16,
+        count: Int,
+        to bits: inout JPEG.BitstreamWriter
+    ) throws(JPEG.Failure) {
+        if let counter: Counter = self.counter {
+            counter.record(symbol)
+            return
+        }
+
+        let entry: UInt32 = self.entries[.init(symbol)]
+        let length: Int = .init(entry >> 16)
+        guard length > 0 else {
+            throw .encoding(.unencodableSymbol(symbol))
+        }
+        bits.write(
+            wide: (entry & 0xFFFF) << UInt32(count) | .init(amplitude),
+            count: length + count
+        )
+    }
+}
