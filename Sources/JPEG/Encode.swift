@@ -64,6 +64,10 @@ extension JPEG.Data.Spectral {
         // neither, since it is not Huffman coded at all.
         let dc: JPEG.Table.Huffman.Encoder?
         let ac: JPEG.Table.Huffman.Encoder?
+        /// The nonzero-coefficient scan, read from the kernel seam once when
+        /// the scan is bound. Reading it per block would put the exclusivity
+        /// check a mutable global carries on every one of them.
+        let nonzero: JPEG.Kernel.NonzeroMask?
 
         init(
             plane: Int,
@@ -75,6 +79,7 @@ extension JPEG.Data.Spectral {
             self.sampling = sampling
             self.dc = dc
             self.ac = ac
+            self.nonzero = JPEG.Kernel.nonzeroMask
         }
     }
 
@@ -274,14 +279,18 @@ extension JPEG.Data.Spectral {
                 (zeros) throws(JPEG.Failure) in
                 zeros.initialize(repeating: 0)
                 return try Self.encode(
-                    .init(zeros), dc: dc, ac: ac, to: &bits, predictor: &predictor
+                    .init(zeros), dc: dc, ac: ac, to: &bits, predictor: &predictor,
+                    nonzero: component.nonzero
                 )
             }
         }
 
         try self.planes[component.plane].withBlock(x: block.x, y: block.y) {
             (coefficients) throws(JPEG.Failure) in
-            try Self.encode(coefficients, dc: dc, ac: ac, to: &bits, predictor: &predictor)
+            try Self.encode(
+                coefficients, dc: dc, ac: ac, to: &bits, predictor: &predictor,
+                nonzero: component.nonzero
+            )
         }
     }
 
@@ -308,7 +317,8 @@ extension JPEG.Data.Spectral {
         dc: UnsafeBufferPointer<UInt32>,
         ac: UnsafeBufferPointer<UInt32>,
         to sink: inout JPEG.BitstreamWriter.Sink,
-        predictor: inout Int32
+        predictor: inout Int32,
+        nonzero: JPEG.Kernel.NonzeroMask? = nil
     ) throws(JPEG.Failure) {
         let value: Int32 = .init(coefficients[0])
         let difference: Int = .init(value - predictor)
@@ -328,11 +338,30 @@ extension JPEG.Data.Spectral {
             count: .init(entry >> 16) + amplitude.category
         )
 
+        // Which scan positions hold a nonzero AC coefficient, as a bitmask.
+        //
+        // With a kernel, in two steps: the kernel says which row-major
+        // positions are nonzero, sixteen at a time, and each set bit is then
+        // moved to its place in scan order. The second step runs once per
+        // nonzero coefficient, a dozen or so in a typical block, where the
+        // loop it replaces tested all 63 positions to find them.
         var mask: UInt64 = 0
-        JPEG.zigzag.withUnsafeBufferPointer { zigzag in
-            for z: Int in 1 ..< 64 {
-                let nonzero: UInt64 = coefficients[zigzag[z]] != 0 ? 1 : 0
-                mask |= nonzero &<< UInt64(z)
+        if let nonzero: JPEG.Kernel.NonzeroMask = nonzero {
+            // The DC term is coded above and is not part of the scan.
+            var stored: UInt64 = nonzero(coefficients.baseAddress!) & ~1
+            JPEG.unzigzag.withUnsafeBufferPointer { unzigzag in
+                while stored != 0 {
+                    let index: Int = stored.trailingZeroBitCount
+                    stored &= stored &- 1
+                    mask |= 1 &<< UInt64(unzigzag[index])
+                }
+            }
+        } else {
+            JPEG.zigzag.withUnsafeBufferPointer { zigzag in
+                for z: Int in 1 ..< 64 {
+                    let nonzero: UInt64 = coefficients[zigzag[z]] != 0 ? 1 : 0
+                    mask |= nonzero &<< UInt64(z)
+                }
             }
         }
 
@@ -390,7 +419,8 @@ extension JPEG.Data.Spectral {
         dc: JPEG.Table.Huffman.Encoder,
         ac: JPEG.Table.Huffman.Encoder,
         to bits: inout JPEG.BitstreamWriter,
-        predictor: inout Int32
+        predictor: inout Int32,
+        nonzero: JPEG.Kernel.NonzeroMask?
     ) throws(JPEG.Failure) {
         // An encoder that only counts has nothing to write and no state worth
         // holding in registers, so it keeps the general path.
@@ -403,7 +433,8 @@ extension JPEG.Data.Spectral {
             try ac.withUnsafeEntries { (ac) throws(JPEG.Failure) in
                 try bits.withSink { (sink) throws(JPEG.Failure) in
                     try Self.encode(
-                        coefficients, dc: dc, ac: ac, to: &sink, predictor: &predictor
+                        coefficients, dc: dc, ac: ac, to: &sink, predictor: &predictor,
+                        nonzero: nonzero
                     )
                 }
             }
