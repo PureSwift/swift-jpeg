@@ -747,6 +747,24 @@ extension JPEG {
         stream: inout Destination
     ) throws(JPEG.Failure) where Destination: JPEG.Bytestream.Destination {
         let gray: Bool = image.format.isGray || options.subsampling == .gray
+        if !gray {
+            let encoded: Bool = try image.pixels.withUnsafeBufferPointer {
+                (pixels) throws(JPEG.Failure) -> Bool in
+                try Self.encode(
+                    planesOf: pixels.baseAddress!,
+                    width: image.width,
+                    height: image.height,
+                    stride: image.stride,
+                    format: image.format,
+                    metadata: image.metadata,
+                    options: options,
+                    stream: &stream
+                )
+            }
+            if encoded {
+                return
+            }
+        }
         let samples: [UInt16] = image.pixels.withUnsafeBufferPointer {
             Self.samples(
                 of: $0.baseAddress!,
@@ -793,6 +811,18 @@ extension JPEG {
         precondition(pixels.count >= stride * (height - 1) + width * format.size)
 
         let gray: Bool = format.isGray || options.subsampling == .gray
+        if !gray, try Self.encode(
+            planesOf: pixels.baseAddress!.assumingMemoryBound(to: UInt8.self),
+            width: width,
+            height: height,
+            stride: stride,
+            format: format,
+            metadata: [],
+            options: options,
+            stream: &stream
+        ) {
+            return
+        }
         let samples: [UInt16] = Self.samples(
             of: pixels.baseAddress!.assumingMemoryBound(to: UInt8.self),
             width: width,
@@ -859,6 +889,95 @@ extension JPEG {
             }
             initialized = count
         }
+    }
+
+    /// Encodes pixels by way of their planes, without the interleaved tier,
+    /// if there is a kernel that converts straight to planes.
+    ///
+    /// The bytes the interleaved route writes, and the tests hold it to
+    /// that. Each component is converted into a full-resolution buffer of
+    /// its own and reduced from there by the code the interleaved route
+    /// reduces it with, reading every sample where that one reads every
+    /// third.
+    ///
+    /// -   Returns: Whether it encoded the image. False means no such kernel
+    ///     is installed and nothing was written.
+    private static func encode<Destination>(
+        planesOf pixels: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        stride: Int,
+        format: PixelFormat,
+        metadata: [JPEG.Metadata],
+        options: EncodeOptions,
+        stream: inout Destination
+    ) throws(JPEG.Failure) -> Bool where Destination: JPEG.Bytestream.Destination {
+        guard let kernel: JPEG.Kernel.PlanarForwardColorTransform =
+            JPEG.Kernel.planarForwardColorTransform
+        else {
+            return false
+        }
+
+        // The process the interleaved route arrives at for these options,
+        // since the layout built here is the one that gets encoded.
+        let coding: JPEG.Coding = options.arithmetic ? .arithmetic : .huffman
+        let process: JPEG.Process = options.progressive
+            ? .progressive(coding: coding, differential: false)
+            : options.arithmetic ? .extended(coding: coding, differential: false) : .baseline
+        let chroma: JPEG.Component.Sampling = .init(x: 1, y: 1)
+        let layout: JPEG.Layout<JPEG.Common> = try .init(
+            format: .ycc(1, 2, 3, precision: 8),
+            process: process,
+            width: width,
+            height: height,
+            sampling: [options.subsampling.luma, chroma, chroma],
+            selectors: [0, 1, 1]
+        )
+
+        // One buffer, the three components end to end and not interleaved:
+        // all of y, then all of cb, then all of cr.
+        let count: Int = width * height
+        let full: [UInt16] = .init(unsafeUninitializedCapacity: 3 * count) {
+            buffer, initialized in
+            let y: UnsafeMutablePointer<UInt16> = buffer.baseAddress!
+            for row: Int in 0 ..< height {
+                kernel(
+                    pixels + row * stride,
+                    .init(format.size), .init(format.red),
+                    .init(format.green), .init(format.blue),
+                    width,
+                    y + row * width,
+                    y + count + row * width,
+                    y + 2 * count + row * width
+                )
+            }
+            // Every row of every component was written above.
+            initialized = 3 * count
+        }
+
+        let planes: [JPEG.Data.Planar<JPEG.Common>.Plane] = full.withUnsafeBufferPointer {
+            full in
+            (0 ..< 3).map { plane in
+                JPEG.Data.Rectangular<JPEG.Common>.subsampled(
+                    plane: plane, of: layout, from: full.baseAddress! + plane * count,
+                    stride: 1, pitch: width, width: width, height: height
+                )
+            }
+        }
+
+        let image: JPEG.Data.Planar<JPEG.Common> = .init(
+            planes: planes, layout: layout, metadata: metadata
+        )
+        try image.compress(
+            stream: &stream,
+            quality: options.quality,
+            restartInterval: options.restartInterval,
+            progressive: options.progressive,
+            arithmetic: options.arithmetic,
+            optimize: options.optimizeHuffman,
+            metadata: options.metadata
+        )
+        return true
     }
 
     private static func encode<Destination>(
