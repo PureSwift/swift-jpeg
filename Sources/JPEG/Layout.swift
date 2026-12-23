@@ -82,8 +82,8 @@ extension JPEG.Layout {
         // ones the format dropped. Sampling is relative to the frame, so
         // ignoring a dropped component would silently rescale the rest.
         let scale: JPEG.Component.Sampling = .init(
-            x: frame.components.values.map(\.sampling.x).max() ?? 1,
-            y: frame.components.values.map(\.sampling.y).max() ?? 1
+            x: frame.components.values.map { $0.sampling.x }.max() ?? 1,
+            y: frame.components.values.map { $0.sampling.y }.max() ?? 1
         )
 
         self.format = format
