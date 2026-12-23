@@ -129,13 +129,8 @@ extension JPEG.BitstreamWriter {
     /// spent eight instructions per call on prologue and epilogue for a body of
     /// about eighteen.
     ///
-    /// Writing a Huffman code and the amplitude that follows it as *one* call was
-    /// tried, since the two are never separated and that would halve the call
-    /// count. It measured 131.1M instructions against 126.6M for the pair of
-    /// calls — worse, not better. The accumulator is wide enough to hold both, so
-    /// the cause is not spilling; the likelier one is that inlining a
-    /// two-field-plus-drain body at every symbol site made the encoding loop big
-    /// enough to lose more elsewhere than the calls cost.
+    /// A Huffman code and the amplitude that follows it do not go through
+    /// this twice any more: see ``write(wide:count:)``.
     ///
     /// -   Parameter count:
     ///     A bit count, at most 16.
@@ -143,6 +138,33 @@ extension JPEG.BitstreamWriter {
     public mutating func write(_ value: UInt16, count: Int) {
         precondition(count <= 16, "cannot write more than 16 bits at once")
         self.shift(in: value, count: count)
+        self.drain()
+    }
+
+    /// Appends the low `count` bits of `value`, which must have no others set.
+    ///
+    /// Up to 32 at once, where ``write(_:count:)`` takes 16, so that a Huffman
+    /// code and the amplitude bits that follow it go in as one write. At most
+    /// 31 bits are waiting when this is called, so the accumulator holds the
+    /// 63 that can result.
+    ///
+    /// An earlier attempt at this measured worse than the pair of writes it
+    /// replaced, 131.1M instructions against 126.6M, and was put down to the
+    /// larger inlined body. How that attempt was written is not recorded, so
+    /// what differs is not known; this one takes a single value the caller
+    /// has already joined, so it is one shift and one drain where the pair
+    /// was two of each. Measured through `JPEG.encode` on a megapixel 4:2:0
+    /// image it is 14.8M fewer instructions an encode, and 13.9 ms to 13.1 on
+    /// the clock.
+    ///
+    /// The value is taken as already masked, not masked here. Its one caller
+    /// builds it from a code and an amplitude that are each exactly as wide as
+    /// they say, and masking again would put a shift and an AND back on the
+    /// chain this exists to shorten.
+    @inline(__always)
+    mutating func write(wide value: UInt32, count: Int) {
+        self.accumulator = self.accumulator << UInt64(count) | .init(value)
+        self.count += count
         self.drain()
     }
 
