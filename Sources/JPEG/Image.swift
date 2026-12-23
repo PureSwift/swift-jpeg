@@ -304,6 +304,50 @@ extension JPEG {
         as format: PixelFormat = .rgb,
         scale: Int = 8
     ) throws(JPEG.Failure) -> Image {
+        if scale == 8, let direct: JPEG.BandDecoder = .init(bytes) {
+            // The common case, a row of MCUs at a time: see `BandDecoder`.
+            let stride: Int = direct.width * format.size
+            let count: Int = stride * direct.height
+            var failure: JPEG.Failure?
+            var pixels: [UInt8]
+            if format.isDense {
+                pixels = .init(unsafeUninitializedCapacity: count) { buffer, initialized in
+                    do throws(JPEG.Failure) {
+                        try direct.decode(
+                            bytes, as: format, into: buffer.baseAddress!, stride: stride
+                        )
+                    } catch {
+                        failure = error
+                    }
+                    // Whatever the outcome: the bytes need no initializing,
+                    // and on failure the array is dropped unread.
+                    initialized = count
+                }
+            } else {
+                pixels = .init(repeating: 0, count: count)
+                do throws(JPEG.Failure) {
+                    try pixels.withUnsafeMutableBufferPointer { (buffer) throws(JPEG.Failure) in
+                        try direct.decode(
+                            bytes, as: format, into: buffer.baseAddress!, stride: stride
+                        )
+                    }
+                } catch {
+                    failure = error
+                }
+            }
+            if let failure: JPEG.Failure = failure {
+                throw failure
+            }
+            return .init(
+                width: direct.width,
+                height: direct.height,
+                format: format,
+                stride: stride,
+                pixels: pixels,
+                metadata: direct.metadata
+            )
+        }
+
         let samples: JPEG.Decoded = try Self.samples(bytes, scale: scale)
         let stride: Int = samples.width * format.size
         let count: Int = stride * samples.height
@@ -359,6 +403,19 @@ extension JPEG {
         into buffer: UnsafeMutableRawBufferPointer,
         stride: Int
     ) throws(JPEG.Failure) -> (width: Int, height: Int, metadata: [JPEG.Metadata]) {
+        if scale == 8, let direct: JPEG.BandDecoder = .init(bytes) {
+            precondition(stride >= direct.width * format.size)
+            precondition(
+                buffer.count >= stride * (direct.height - 1) + direct.width * format.size
+            )
+            try direct.decode(
+                bytes, as: format,
+                into: buffer.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                stride: stride
+            )
+            return (direct.width, direct.height, direct.metadata)
+        }
+
         let samples: JPEG.Decoded = try Self.samples(bytes, scale: scale)
         precondition(stride >= samples.width * format.size)
         precondition(
@@ -395,6 +452,11 @@ extension JPEG {
         rows: UnsafeMutablePointer<UInt8>,
         stride: Int
     ) throws(JPEG.Failure) -> (width: Int, height: Int, metadata: [JPEG.Metadata]) {
+        if scale == 8, let direct: JPEG.BandDecoder = .init(bytes) {
+            try direct.decode(bytes, as: format, into: rows, stride: stride)
+            return (direct.width, direct.height, direct.metadata)
+        }
+
         let samples: JPEG.Decoded = try Self.samples(bytes, scale: scale)
         samples.write(as: format, into: rows, stride: stride)
         return (samples.width, samples.height, samples.metadata)
