@@ -144,12 +144,21 @@ jobs:
       # One C program against both libraries, on the same runner in the same
       # minute. It is the only place the two are measured side by side, and a
       # figure for one of them taken anywhere else says nothing about the
-      # other. Like the absolute times above, it is recorded and not judged.
+      # other.
+      #
+      # The times are recorded and not judged, like the ones above. The ratio
+      # between the two libraries is judged: it must not fall well below what
+      # Conformance/benchmark.floor says this library has already reached.
+      # The status is carried past the output by hand because this shell has
+      # no pipefail, and a check whose failure a pipe swallows is not one.
       - name: Compare with libjpeg-turbo
         env:
           CC: clang
         run: |
-          ./Conformance/benchmark.sh | tee /tmp/comparison.txt
+          status=0
+          ./Conformance/benchmark.sh > /tmp/comparison.txt || status=$?
+          cat /tmp/comparison.txt
+          exit $status
 
       # Recorded on the run summary so a human can watch the absolute numbers
       # drift over time, which is what they are good for. Nothing fails on them.
