@@ -130,6 +130,52 @@ print(String(format: "  decode  %@  %6.2f Mpixel/s", seconds(decodeTime), megapi
 print(String(format: "  encode  %@  %6.2f Mpixel/s", seconds(encodeTime), megapixels / encodeTime))
 print("")
 
+// MARK: - pixels
+
+// The figures above start and stop at the codec's own tiers: the encoder is
+// handed YCbCr samples it never had to convert, and the decoder's output is an
+// array of a type only this library has. These are the same image through the
+// calls a program actually makes — packed RGB bytes in, a file's bytes out, and
+// back — so they include the color conversion on both sides and whatever each
+// call costs to get in and out of.
+//
+// Four codings of the one image rather than one, because they stress different
+// stages: 4:4:4 has no resampling and three times the chroma to transform, gray
+// has no color at all, and progressive makes ten passes over coefficients the
+// sequential coder touches once.
+let packed: [UInt8] = pixels.flatMap { [$0.r, $0.g, $0.b] }
+let picture: JPEG.Image = .init(width: side, height: side, format: .rgb, pixels: packed)
+
+print("pixels")
+for (name, options): (String, JPEG.EncodeOptions) in [
+    ("4:2:0", .init(quality: 85, subsampling: .s420)),
+    ("4:4:4", .init(quality: 85, subsampling: .s444)),
+    ("gray", .init(quality: 85, subsampling: .gray)),
+    ("progressive", .init(quality: 85, subsampling: .s420, progressive: true)),
+] {
+    let file: [UInt8] = try JPEG.encode(picture, options: options)
+    let encodeTime: Double = try best(reps) {
+        _ = try JPEG.encode(picture, options: options)
+    }
+    let decodeTime: Double = try best(reps) {
+        _ = try JPEG.decode(file)
+    }
+    print(String(
+        format: "  %@  decode  %@  %6.2f Mpixel/s    encode  %@  %6.2f Mpixel/s",
+        name.padding(toLength: 11, withPad: " ", startingAt: 0),
+        seconds(decodeTime), megapixels / decodeTime,
+        seconds(encodeTime), megapixels / encodeTime
+    ))
+}
+print("")
+
+// `--pixels` stops here. An A/B of a change to the pipeline wants these figures
+// and nothing after them, and a profile of one is easier to read without the
+// kernel loops below in it.
+if arguments.contains("--pixels") {
+    exit(0)
+}
+
 // MARK: - kernels
 
 // Measured back to back in one process so a loaded runner affects both alike
