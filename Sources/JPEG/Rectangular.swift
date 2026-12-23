@@ -255,10 +255,42 @@ extension JPEG.Data.Planar {
         height: Int,
         stride: Int
     ) {
+        for plane: Int in self.planes.indices {
+            self.fill(
+                plane: plane, into: values, width: width, height: height,
+                stride: stride, pitch: width * stride, offset: plane
+            )
+        }
+    }
+
+    /// Whether a plane is sampled as densely as the frame, and so is copied
+    /// by ``interleaved()`` and not interpolated.
+    func isFullResolution(plane: Int) -> Bool {
+        let scale: JPEG.Component.Sampling = self.layout.scale
+        let sampling: JPEG.Component.Sampling = self.layout.planes[plane].sampling
+        return sampling.x == scale.x && sampling.y == scale.y
+    }
+
+    /// Writes one plane at full resolution: sample `x` of row `y` goes to
+    /// `values[y * pitch + offset + x * stride]`.
+    ///
+    /// The spacing is a parameter so that the one upsampler serves two
+    /// layouts. Interleaving writes each plane to every `stride`-th element;
+    /// a caller that wants the plane on its own passes a stride of one. Both
+    /// get the same arithmetic because both run this code.
+    func fill(
+        plane: Int,
+        into values: UnsafeMutableBufferPointer<UInt16>,
+        width: Int,
+        height: Int,
+        stride: Int,
+        pitch: Int,
+        offset: Int
+    ) {
         let scale: JPEG.Component.Sampling = self.layout.scale
 
-        for (plane, component): (Int, JPEG.Component) in self.layout.planes.enumerated() {
-            let sampling: JPEG.Component.Sampling = component.sampling
+        do {
+            let sampling: JPEG.Component.Sampling = self.layout.planes[plane].sampling
             let source: Plane = self.planes[plane]
 
             let extent: (x: Int, y: Int) = source.size
@@ -291,7 +323,7 @@ extension JPEG.Data.Planar {
                         // only thing a wider body buys is instruction cache
                         // pressure. Eight is where the two curves part.
                         var output: UnsafeMutablePointer<UInt16> =
-                            destination + (y * width * stride + plane)
+                            destination + (y * pitch + offset)
                         var input: UnsafePointer<UInt16> = source + y * extent.x
                         var x: Int = 0
                         while x + 8 <= width {
@@ -315,7 +347,7 @@ extension JPEG.Data.Planar {
                         }
                     }
                 }
-                continue
+                return
             }
 
             // Column coordinates repeat on every row, so they are computed
@@ -398,7 +430,7 @@ extension JPEG.Data.Planar {
                           )
                       }
 
-                      var output: Int = y * width * stride + plane
+                      var output: Int = y * pitch + offset
                       var x: Int = 0
                       while x < interior.lowerBound {
                           values[output] = tabulated(x)
