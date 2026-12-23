@@ -314,6 +314,7 @@ extension JPEG.Data.Planar {
         // read of one is pure overhead at block granularity. The mirror of the
         // hoist in `decomposed(scale:)`.
         let kernel: JPEG.Kernel.ForwardTransform = JPEG.Kernel.forwardTransform
+        let fused: JPEG.Kernel.ForwardTransformQuantize? = JPEG.Kernel.forwardTransformQuantize
 
         for plane: Int in self.layout.planes.indices {
             let selector: JPEG.Table.Quantization.Key = self.layout.planes[plane].selector
@@ -327,6 +328,40 @@ extension JPEG.Data.Planar {
             // loop multiply instead of divide.
             let reciprocal: JPEG.Table.Quantization.Reciprocal? =
                 table.reciprocal(precision: precision)
+
+            // The fused kernel, when one is installed and this table fits it.
+            // It reads each block where it lies in the plane and writes its
+            // levels where they belong in the row of blocks, so none of the
+            // three scratch blocks below is involved and nothing is copied in
+            // either direction.
+            if  let fused: JPEG.Kernel.ForwardTransformQuantize = fused,
+                let narrowed: (multipliers: [UInt32], addends: [UInt32]) =
+                    reciprocal?.narrowed
+            {
+                self.planes[plane].withUnsafeSamples { source in
+                narrowed.multipliers.withUnsafeBufferPointer { multipliers in
+                narrowed.addends.withUnsafeBufferPointer { addends in
+                    for by: Int in 0 ..< blocks.y {
+                        spectral.planes[plane].withBlockRow(by) { destination in
+                            let row: UnsafePointer<UInt16> =
+                                source.baseAddress! + by * 8 * extent.x
+                            for bx: Int in 0 ..< blocks.x {
+                                fused(
+                                    row + bx * 8,
+                                    extent.x,
+                                    .init(precision),
+                                    multipliers.baseAddress!,
+                                    addends.baseAddress!,
+                                    destination.baseAddress! + bx * 64
+                                )
+                            }
+                        }
+                    }
+                }
+                }
+                }
+                continue
+            }
 
             // Three scratch blocks for the whole plane. The array-returning
             // transform and quantize allocate one each per block, and a
