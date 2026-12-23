@@ -798,4 +798,189 @@ struct AccelerateTests {
             }
         }
     }
+
+    /// The planar encoding kernel must write the samples the interleaved one
+    /// does, in three rows where that one uses one.
+    ///
+    /// Three and four byte pixels in every channel order the engine defines,
+    /// every count to forty for the tails, and a guard sample either side of
+    /// each row.
+    @Test("planar forward color transform matches the interleaved one")
+    func planarForwardColor() throws {
+        var generator: Generator = .init(seed: 0xF0C0)
+        var cases: Int = 0
+        var mismatches: Int = 0
+
+        try Self.accelerated { _ in
+            guard let planar: JPEG.Kernel.PlanarForwardColorTransform =
+                JPEG.Kernel.planarForwardColorTransform
+            else {
+                return
+            }
+            let interleaved: JPEG.Kernel.ForwardColorTransform =
+                JPEG.Kernel.forwardColorTransform
+
+            for format: JPEG.PixelFormat in ImageTests.formats {
+                for count: Int in 0 ... 40 {
+                    // Room past the last pixel: the vector loop reads whole
+                    // registers, as it does for the interleaved form.
+                    var pixels: [UInt8] = .init(repeating: 0, count: count * format.size + 32)
+                    for i: Int in pixels.indices {
+                        pixels[i] = .init(truncatingIfNeeded: generator.next() >> 24)
+                    }
+                    let size: Int32 = .init(format.size)
+                    let (r, g, b): (Int32, Int32, Int32) =
+                        (.init(format.red), .init(format.green), .init(format.blue))
+
+                    var mixed: [UInt16] = .init(repeating: 0, count: 3 * count + 1)
+                    mixed.withUnsafeMutableBufferPointer {
+                        interleaved(pixels, size, r, g, b, count, $0.baseAddress!)
+                    }
+
+                    var rows: [[UInt16]] = .init(
+                        repeating: .init(repeating: 0xA5A5, count: count + 2), count: 3
+                    )
+                    var y: [UInt16] = rows[0], cb: [UInt16] = rows[1], cr: [UInt16] = rows[2]
+                    y.withUnsafeMutableBufferPointer { y in
+                        cb.withUnsafeMutableBufferPointer { cb in
+                            cr.withUnsafeMutableBufferPointer { cr in
+                                planar(
+                                    pixels, size, r, g, b, count,
+                                    y.baseAddress! + 1, cb.baseAddress! + 1, cr.baseAddress! + 1
+                                )
+                            }
+                        }
+                    }
+                    rows = [y, cb, cr]
+
+                    cases += 1
+                    for (plane, row): (Int, [UInt16]) in rows.enumerated() {
+                        let expected: [UInt16] =
+                            [0xA5A5] + (0 ..< count).map { mixed[3 * $0 + plane] } + [0xA5A5]
+                        if row != expected {
+                            mismatches += 1
+                        }
+                    }
+                }
+            }
+            try #require(cases > 200)
+        }
+        #expect(mismatches == 0, "\(mismatches) rows of \(cases) cases")
+    }
+
+    /// The box kernel must average exactly as the subsampler's own loop.
+    ///
+    /// Rounded half up, which is the `+ 2` before the shift. Samples run to
+    /// the top of the range the kernel is specified for, just under
+    /// `1 << 14`, where a row sum is one short of what its signed lanes
+    /// hold; and every count to forty for the tails.
+    @Test("box filter matches")
+    func boxes() throws {
+        var generator: Generator = .init(seed: 0xB0C5)
+        var cases: Int = 0
+        var mismatches: Int = 0
+
+        try Self.accelerated { _ in
+            guard let boxes: JPEG.Kernel.BoxPairs = JPEG.Kernel.boxPairs else {
+                return
+            }
+            for limit: UInt64 in [256, 4096, 16384] {
+                for count: Int in 0 ... 40 {
+                    for extreme: Bool in [false, true] {
+                        var above: [UInt16] = .init(repeating: 0, count: 2 * count + 1)
+                        var below: [UInt16] = above
+                        for i: Int in 0 ..< 2 * count {
+                            above[i] = extreme ? .init(limit - 1) : .init(generator.next() >> 20 % limit)
+                            below[i] = extreme ? .init(limit - 1) : .init(generator.next() >> 20 % limit)
+                        }
+                        var expected: [UInt16] = .init(repeating: 0xA5A5, count: count + 2)
+                        for i: Int in 0 ..< count {
+                            let total: Int = .init(above[2 * i]) + .init(above[2 * i + 1])
+                                + .init(below[2 * i]) + .init(below[2 * i + 1])
+                            expected[i + 1] = .init((total + 2) >> 2)
+                        }
+                        var actual: [UInt16] = .init(repeating: 0xA5A5, count: count + 2)
+                        actual.withUnsafeMutableBufferPointer {
+                            boxes(above, below, count, $0.baseAddress! + 1)
+                        }
+                        cases += 1
+                        if actual != expected {
+                            mismatches += 1
+                        }
+                    }
+                }
+            }
+            try #require(cases > 200)
+        }
+        #expect(mismatches == 0, "\(mismatches) of \(cases) cases")
+    }
+
+    /// An encode that goes from pixels to planes must write the file the
+    /// interleaved route does.
+    ///
+    /// With the planar kernels installed `JPEG.encode` never builds the
+    /// interleaved image, so the portable suite does not reach this. The
+    /// same encode is run twice under the same transform kernels, once with
+    /// the two planar ones taken out again, and the files compared.
+    ///
+    /// Every subsampling, since that is what the path branches on: all
+    /// planes copied, chroma halved across, and chroma boxed. Sizes that are
+    /// one pixel, whole blocks, and odd both ways, so that the padding out
+    /// to a block is exercised at every edge. Three and four byte pixels
+    /// with padded rows. And each way of coding the result, because the
+    /// path builds the layout those depend on.
+    @Test(
+        "encoding from planes matches the interleaved tier",
+        arguments: [JPEG.Subsampling.s444, .s422, .s420]
+    )
+    func planesEncode(_ subsampling: JPEG.Subsampling) throws {
+        var generator: Generator = .init(seed: 0xE2C0)
+        let variants: [JPEG.EncodeOptions] = [
+            .init(subsampling: subsampling),
+            .init(quality: 40, subsampling: subsampling, progressive: true),
+            .init(subsampling: subsampling, arithmetic: true),
+            .init(quality: 95, subsampling: subsampling, restartInterval: 3, optimizeHuffman: true),
+        ]
+
+        try Self.accelerated { _ in
+            let planar: JPEG.Kernel.PlanarForwardColorTransform? =
+                JPEG.Kernel.planarForwardColorTransform
+            let boxes: JPEG.Kernel.BoxPairs? = JPEG.Kernel.boxPairs
+            guard planar != nil else {
+                return
+            }
+
+            for (width, height): (Int, Int) in [(1, 1), (16, 16), (17, 9), (7, 33), (133, 101)] {
+                for format: JPEG.PixelFormat in [.rgb, .bgra] {
+                    let stride: Int = width * format.size + 3
+                    var pixels: [UInt8] = .init(repeating: 0, count: stride * height + 32)
+                    for i: Int in pixels.indices {
+                        // Smooth with some noise: enough structure to code
+                        // like a picture and enough variety to tell samples
+                        // apart.
+                        pixels[i] = .init(truncatingIfNeeded: i / 3 + .init(generator.next() >> 60))
+                    }
+                    let image: JPEG.Image = .init(
+                        width: width, height: height, format: format,
+                        stride: stride, pixels: pixels
+                    )
+
+                    for options: JPEG.EncodeOptions in variants {
+                        JPEG.Kernel.planarForwardColorTransform = planar
+                        JPEG.Kernel.boxPairs = boxes
+                        let actual: [UInt8] = try JPEG.encode(image, options: options)
+
+                        JPEG.Kernel.planarForwardColorTransform = nil
+                        JPEG.Kernel.boxPairs = nil
+                        let expected: [UInt8] = try JPEG.encode(image, options: options)
+
+                        #expect(
+                            actual == expected,
+                            "\(width)x\(height) size \(format.size) progressive \(options.progressive) arithmetic \(options.arithmetic)"
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
