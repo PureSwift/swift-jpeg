@@ -129,6 +129,10 @@ void jpeg_accel_fdct8_quantize_avx2(const uint16_t *JPEG_NONNULL samples,
                                     const uint32_t *JPEG_NONNULL addends,
                                     int16_t *JPEG_NONNULL levels);
 
+/* Which of a block's 64 coefficients are nonzero: bit `i` of the result is set
+ * exactly when `block[i]` is not zero. Row-major, as the block is stored. */
+uint64_t jpeg_accel_nonzero_mask_avx2(const int16_t *JPEG_NONNULL block);
+
 /* The same two, for AArch64. */
 void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
                            int32_t precision,
