@@ -662,4 +662,140 @@ struct AccelerateTests {
         }
         #expect(mismatches == 0, "\(mismatches) of \(blocks) blocks")
     }
+
+    /// The planar colour kernel must write the bytes the interleaved one
+    /// does for the same samples.
+    ///
+    /// They are two entrances to one conversion, and a decode picks between
+    /// them by what is installed — so a difference would be an image whose
+    /// colours depend on the machine. Every count from none to forty, which
+    /// puts every length of scalar tail after every number of vector
+    /// iterations; samples over the full sixteen bits, since narrowing
+    /// truncates and does not clamp; and the shifts of 8, 12 and 16-bit
+    /// precision, plus a negative one for a precision under eight.
+    @Test("planar color transform matches the interleaved one")
+    func planarColor() throws {
+        var generator: Generator = .init(seed: 0x91A7)
+        var cases: Int = 0
+        var mismatches: Int = 0
+
+        try Self.accelerated { _ in
+            guard let planar: JPEG.Kernel.PlanarColorTransform =
+                JPEG.Kernel.planarColorTransform
+            else {
+                return
+            }
+            let interleaved: JPEG.Kernel.ColorTransform = JPEG.Kernel.colorTransform
+
+            for shift: Int32 in [0, 4, 8, -2] {
+                for count: Int in 0 ... 40 {
+                    for _: Int in 0 ..< 8 {
+                        var y: [UInt16] = []
+                        var cb: [UInt16] = []
+                        var cr: [UInt16] = []
+                        var mixed: [UInt16] = []
+                        for _: Int in 0 ..< count {
+                            // Half the cases stay in range for the precision,
+                            // where the colours are meaningful; half do not.
+                            let mask: UInt64 = generator.next() & 1 == 0
+                                ? 0xFFFF
+                                : (1 << UInt64(8 + Int(shift))) - 1
+                            let sample: (UInt16, UInt16, UInt16) = (
+                                .init(generator.next() >> 20 & mask),
+                                .init(generator.next() >> 20 & mask),
+                                .init(generator.next() >> 20 & mask)
+                            )
+                            y.append(sample.0)
+                            cb.append(sample.1)
+                            cr.append(sample.2)
+                            mixed += [sample.0, sample.1, sample.2]
+                        }
+                        // A guard byte either side: the kernel is handed rows
+                        // of a caller's buffer and must not write outside its
+                        // `3 * count`.
+                        var expected: [UInt8] = .init(repeating: 0xA5, count: 3 * count + 2)
+                        var actual: [UInt8] = expected
+                        // Never empty, so the pointers are never nil.
+                        y.append(0); cb.append(0); cr.append(0); mixed.append(0)
+                        expected.withUnsafeMutableBufferPointer {
+                            interleaved(mixed, count, shift, $0.baseAddress! + 1)
+                        }
+                        actual.withUnsafeMutableBufferPointer {
+                            planar(y, cb, cr, count, shift, $0.baseAddress! + 1)
+                        }
+                        cases += 1
+                        if actual != expected {
+                            mismatches += 1
+                        }
+                    }
+                }
+            }
+            try #require(cases > 1000)
+        }
+        #expect(mismatches == 0, "\(mismatches) of \(cases) cases")
+    }
+
+    /// A decode that goes from planes to pixels must produce the pixels the
+    /// interleaved tier does.
+    ///
+    /// With a planar kernel installed, `JPEG.decode` skips the interleaved
+    /// image altogether for a YCbCr file, so nothing in the portable suite
+    /// reaches the code that does it. Here both are run under the same
+    /// kernels and compared: every fixture, every pixel format, reduced
+    /// scales as well as full size, and a row stride wider than the pixels
+    /// so that a row written a byte too long shows up.
+    ///
+    /// The fixtures cover what the path branches on: all three planes at
+    /// full resolution, chroma halved one way and both, widths that are and
+    /// are not whole blocks, and gray files, which do not take the path and
+    /// must still come out the same.
+    @Test("decoding from planes matches the interleaved tier", arguments: ImageTests.fixtures)
+    func planes(_ name: String) throws {
+        let url: URL = try #require(
+            Bundle.module.url(forResource: "Images/\(name)", withExtension: "jpg")
+        )
+        let bytes: [UInt8] = .init(try Data(contentsOf: url))
+
+        try Self.accelerated { _ in
+            for scale: Int in [8, 5, 4, 1] {
+                let tier: JPEG.Data.Rectangular<JPEG.Common> =
+                    try JPEG.Data.Spectral<JPEG.Common>.decompress(bytes)
+                        .rectangular(scale: scale)
+
+                for format: JPEG.PixelFormat in ImageTests.formats + [.gray] {
+                    let stride: Int = tier.width * format.size + 5
+                    let count: Int = stride * tier.height
+
+                    var expected: [UInt8] = .init(repeating: 0x5A, count: count)
+                    expected.withUnsafeMutableBufferPointer {
+                        tier.write(as: format, into: $0.baseAddress!, stride: stride)
+                    }
+
+                    var actual: [UInt8] = .init(repeating: 0x5A, count: count)
+                    let size: (width: Int, height: Int, metadata: [JPEG.Metadata]) =
+                        try actual.withUnsafeMutableBytes {
+                            try JPEG.decode(
+                                bytes, as: format, scale: scale, into: $0, stride: stride
+                            )
+                        }
+
+                    #expect(size.width == tier.width)
+                    #expect(size.height == tier.height)
+                    #expect(actual == expected, "\(name) scale \(scale) size \(format.size)")
+
+                    let image: JPEG.Image = try JPEG.decode(bytes, as: format, scale: scale)
+                    var packed: [UInt8] = .init(
+                        repeating: format.isDense ? 0x5A : 0,
+                        count: tier.width * format.size * tier.height
+                    )
+                    packed.withUnsafeMutableBufferPointer {
+                        tier.write(
+                            as: format, into: $0.baseAddress!, stride: tier.width * format.size
+                        )
+                    }
+                    #expect(image.pixels == packed, "\(name) scale \(scale) packed")
+                }
+            }
+        }
+    }
 }
