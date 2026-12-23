@@ -163,3 +163,22 @@ extension JPEG.Table.Huffman.Encoder {
         )
     }
 }
+
+extension JPEG.Table.Huffman.Encoder {
+    /// Whether this encoder counts symbols instead of writing them.
+    var isCounting: Bool {
+        self.counter != nil
+    }
+
+    /// Runs `body` on the 256 entries, one per symbol: the code in the low 16
+    /// bits and its length above them, or zero for a symbol with no code.
+    ///
+    /// For a loop that looks up many symbols and would otherwise reach the
+    /// table through this object, and bounds check it, once for each.
+    @inline(__always)
+    func withUnsafeEntries<T, E>(
+        _ body: (UnsafeBufferPointer<UInt32>) throws(E) -> T
+    ) throws(E) -> T where E: Error {
+        try self.entries.withUnsafeBufferPointer(body)
+    }
+}
