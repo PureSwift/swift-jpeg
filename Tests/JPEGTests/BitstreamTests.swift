@@ -6,6 +6,115 @@ import Testing
 /// a single misplaced bit desynchronizes every symbol after it, so the image
 /// goes wrong far from the actual mistake.
 struct BitstreamTests {
+    /// Unstuffing, held against a byte-at-a-time reference over inputs long
+    /// enough to reach the eight-byte fast path.
+    ///
+    /// The hand-written cases below are all shorter than eight bytes, so the
+    /// word scan never runs in any of them — it would have been possible to
+    /// break it and keep every one of them passing. This is the test that
+    /// covers it, and the lengths are chosen to straddle the word boundary in
+    /// both directions.
+    @Test
+    func unstuffingMatchesAByteAtATimeReference() {
+        /// The documented semantics, one byte at a time: everything up to and
+        /// including a `0xFF` is kept, and the byte after a `0xFF` is dropped
+        /// if it is `0x00` and otherwise kept without being examined for
+        /// stuffing of its own.
+        func reference(_ input: [UInt8]) -> [UInt8] {
+            var output: [UInt8] = []
+            var i: Int = 0
+            while i < input.count {
+                var j: Int = i
+                while j < input.count, input[j] != 0xFF {
+                    j += 1
+                }
+                guard j < input.count else {
+                    output.append(contentsOf: input[i...])
+                    break
+                }
+                output.append(contentsOf: input[i ... j])
+                i = j + 1
+                if i < input.count {
+                    if input[i] != 0x00 {
+                        output.append(input[i])
+                    }
+                    i += 1
+                }
+            }
+            return output
+        }
+
+        var state: UInt64 = 0x5DEECE66D
+        func random(_ bound: UInt64) -> Int {
+            state ^= state >> 12; state ^= state << 25; state ^= state >> 27
+            return .init((state &* 2685821657736338717) >> 33 % bound)
+        }
+
+        var longest: Int = 0
+        for round: Int in 0 ..< 4000 {
+            // Lengths from nothing to well past a word, so a run of clean
+            // bytes reaches the fast path and a 0xFF lands at every offset
+            // within a word across the corpus.
+            let count: Int = round % 40
+            var input: [UInt8] = []
+            for _: Int in 0 ..< count {
+                // Weighted towards the bytes that mean something here, with
+                // enough clean bytes between them to make whole words skippable.
+                switch random(8) {
+                case 0:     input.append(0xFF)
+                case 1:     input.append(0x00)
+                default:    input.append(.init(truncatingIfNeeded: random(254) + 1))
+                }
+            }
+
+            let expected: [UInt8] = reference(input)
+            let bits: JPEG.Bitstream = .init(input)
+
+            #expect(bits.count == expected.count << 3, "length, input \(input)")
+            guard bits.count == expected.count << 3 else {
+                continue
+            }
+            for byte: Int in 0 ..< expected.count {
+                var reader: JPEG.Bitstream = .init(input)
+                reader.advance(byte << 3)
+                #expect(
+                    reader.peek(8) == .init(expected[byte]),
+                    "byte \(byte), input \(input)"
+                )
+            }
+            longest = max(longest, input.count)
+        }
+
+        // A corpus that never reached the fast path would pass every
+        // assertion above and prove nothing about it.
+        #expect(longest >= 16, "the corpus never reached the word scan")
+
+        // The corpus above stops at 39 bytes, so the word scan only ever takes
+        // a few steps in a row. This is the shape of a real scan: kilobytes,
+        // with a 0xFF rare enough that most runs cross many words.
+        var input: [UInt8] = []
+        for _: Int in 0 ..< 5000 {
+            if random(200) == 0 {
+                input.append(0xFF)
+                input.append(random(4) == 0 ? 0xD0 : 0x00)
+            } else {
+                input.append(.init(truncatingIfNeeded: random(255)))
+            }
+        }
+
+        let expected: [UInt8] = reference(input)
+        #expect(expected.count < input.count, "nothing was stuffed")
+
+        var reader: JPEG.Bitstream = .init(input)
+        #expect(reader.count == expected.count << 3)
+        var actual: [UInt8] = []
+        for _: Int in 0 ..< expected.count {
+            actual.append(.init(truncatingIfNeeded: reader.peek(8)))
+            reader.advance(8)
+        }
+        #expect(actual == expected)
+    }
+
     @Test
     func removesByteStuffing() {
         // A literal 0xFF in entropy coded data is always written as FF 00. The
