@@ -112,6 +112,30 @@ extension JPEG.Data.Spectral {
             : self.layout.blocks(plane: resolved[0].plane, scan: scan)
         let total: Int = units.x * units.y
 
+        // A sequential scan — the only kind a baseline image has — goes to a
+        // decoder written for it. Everything below is what that decoder is
+        // held to, and what the progressive scans still run.
+        if case .sequential = kind, !ecs.isEmpty, JPEG.Bitstream.Direct.isEnabled {
+            var components: [JPEG.SequentialComponent] = []
+            for component: Resolved in resolved {
+                guard
+                let dc: JPEG.Table.Huffman = component.dc,
+                let ac: JPEG.Table.Huffman = component.ac
+                else {
+                    break
+                }
+                components.append(
+                    .init(plane: component.plane, sampling: component.sampling, dc: dc, ac: ac)
+                )
+            }
+            if components.count == resolved.count {
+                return try self.decode(
+                    sequential: ecs, components: components, units: units,
+                    restartInterval: restartInterval
+                )
+            }
+        }
+
         var decoded: Int = 0
         for interval: [UInt8] in try JPEG.Bitstream.intervals(
             of: ecs,
