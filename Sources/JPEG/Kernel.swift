@@ -228,6 +228,44 @@ extension JPEG {
         public nonisolated(unsafe)
         static var forwardTransformQuantize: ForwardTransformQuantize? = nil
 
+        /// Converts YCbCr samples held a component to a row into packed
+        /// 8-bit RGB.
+        ///
+        /// ``ColorTransform`` with its input in the layout the decoder
+        /// actually has. The planes of a decoded image are separate, so
+        /// feeding the interleaved form means writing all three into one
+        /// buffer a sample at a time, only for the kernel to pull them apart
+        /// again. This takes them as they are.
+        ///
+        /// -   Parameters:
+        ///     -   y: `count` luma samples.
+        ///     -   cb: `count` blue-difference samples.
+        ///     -   cr: `count` red-difference samples.
+        ///     -   count: The number of pixels.
+        ///     -   shift: As for ``ColorTransform``.
+        ///     -   rgb: Where to write `3 * count` bytes: r, g, b per pixel.
+        public typealias PlanarColorTransform = @convention(c) (
+            _ y: UnsafePointer<UInt16>,
+            _ cb: UnsafePointer<UInt16>,
+            _ cr: UnsafePointer<UInt16>,
+            _ count: Int,
+            _ shift: Int32,
+            _ rgb: UnsafeMutablePointer<UInt8>
+        ) -> Void
+
+        /// The planar colour conversion in use, or nil for none.
+        ///
+        /// Nil means a decode to pixels interleaves its planes and goes
+        /// through ``colorTransform``, as it always has. It is optional, not
+        /// defaulted to a portable loop, so that a platform with a vector
+        /// kernel for the interleaved form and none for this one keeps the
+        /// vector kernel.
+        ///
+        /// Must write exactly the bytes ``colorTransform`` writes for the
+        /// same samples.
+        public nonisolated(unsafe)
+        static var planarColorTransform: PlanarColorTransform? = nil
+
         /// Reports which of a block's 64 coefficients are nonzero.
         ///
         /// Bit `i` of the result is set exactly when `block[i]` is not zero,
@@ -328,6 +366,7 @@ extension JPEG.Kernel {
         Self.dequantizeInverseTransform = nil
         Self.forwardTransformQuantize = nil
         Self.nonzeroMask = nil
+        Self.planarColorTransform = nil
         Self.description = "portable"
     }
 }
