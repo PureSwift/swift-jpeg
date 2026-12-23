@@ -273,3 +273,77 @@ void jpeg_accel_ycc_to_rgb_neon(const uint16_t *interleaved, ptrdiff_t count,
     ycc_to_rgb_scalar(interleaved, count, shift < 0 ? -shift : 0,
                       shift > 0 ? shift : 0, rgb);
 }
+
+
+/* Eight-bit Y, Cb and Cr, each in its own run, to packed RGB: eight pixels
+ * an iteration in 16-bit lanes.
+ *
+ * The coefficients are split as in the AVX2 kernel, into a whole part that
+ * is an add and a fraction that fits a signed word:
+ *
+ *     R = Y + Cr     + ((26345 * Cr + 32768) >> 16)
+ *     B = Y + 2 * Cb + ((-14942 * Cb + 32768) >> 16)
+ *     G = Y - Cr     + ((-22554 * Cb + 18734 * Cr + 32768) >> 16)
+ *
+ * Here the rounded products need no trick: the widening multiply keeps all
+ * 32 bits and the rounding narrowing shift is exactly (x + 32768) >> 16. */
+static void ycc_rows_to_rgb_scalar(const uint8_t *y, const uint8_t *cb,
+                                   const uint8_t *cr, ptrdiff_t count,
+                                   uint8_t *rgb) {
+    for (ptrdiff_t i = 0; i < count; ++i) {
+        const int32_t luma = ((int32_t)y[i] << 16) + 32768;
+        const int32_t u = (int32_t)cb[i] - 128;
+        const int32_t v = (int32_t)cr[i] - 128;
+        const int32_t r = (luma + 91881 * v) >> 16;
+        const int32_t g = (luma - 22554 * u - 46802 * v) >> 16;
+        const int32_t b = (luma + 116130 * u) >> 16;
+        rgb[3 * i] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+        rgb[3 * i + 1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+        rgb[3 * i + 2] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+    }
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+
+static inline int16x8_t rounded(int16x8_t x, int16_t k) {
+    return vcombine_s16(vrshrn_n_s32(vmull_n_s16(vget_low_s16(x), k), 16),
+                        vrshrn_n_s32(vmull_n_s16(vget_high_s16(x), k), 16));
+}
+
+#endif
+
+void jpeg_accel_ycc_rows_to_rgb_neon(const uint8_t *y, const uint8_t *cb,
+                                     const uint8_t *cr, ptrdiff_t count,
+                                     uint8_t *rgb) {
+    ptrdiff_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const int16x8_t bias = vdupq_n_s16(128);
+    for (; i + 8 <= count; i += 8) {
+        const int16x8_t luma = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(y + i)));
+        const int16x8_t u = vsubq_s16(
+            vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cb + i))), bias);
+        const int16x8_t v = vsubq_s16(
+            vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cr + i))), bias);
+
+        const int16x8_t red =
+            vaddq_s16(vaddq_s16(luma, v), rounded(v, 26345));
+        const int16x8_t blue = vaddq_s16(
+            vaddq_s16(luma, vshlq_n_s16(u, 1)), rounded(u, -14942));
+        const int16x8_t mixed = vcombine_s16(
+            vrshrn_n_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(u), -22554),
+                                     vget_low_s16(v), 18734),
+                         16),
+            vrshrn_n_s32(vmlal_n_s16(vmull_n_s16(vget_high_s16(u), -22554),
+                                     vget_high_s16(v), 18734),
+                         16));
+        const int16x8_t green = vaddq_s16(vsubq_s16(luma, v), mixed);
+
+        uint8x8x3_t pixels;
+        pixels.val[0] = vqmovun_s16(red);
+        pixels.val[1] = vqmovun_s16(green);
+        pixels.val[2] = vqmovun_s16(blue);
+        vst3_u8(rgb + 3 * i, pixels);
+    }
+#endif
+    ycc_rows_to_rgb_scalar(y + i, cb + i, cr + i, count - i, rgb + 3 * i);
+}
