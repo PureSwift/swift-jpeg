@@ -79,9 +79,12 @@ TARGET_AVX2 static inline __m128i pack(__m256i v) {
     return _mm_packus_epi16(words, words);
 }
 
-TARGET_AVX2 static void ycc_to_rgb_avx2(const uint16_t *interleaved,
-                                        ptrdiff_t count, int32_t left,
-                                        int32_t right, uint8_t *rgb) {
+/* Converts eight pixels whose components are already in a register each,
+ * and writes their twenty-four bytes. Shared by the interleaved and the
+ * planar loops so that the two cannot come to differ. */
+TARGET_AVX2 static inline void convert8(__m128i y16, __m128i cb16, __m128i cr16,
+                                        int32_t left, int32_t right,
+                                        uint8_t *out) {
     /* Narrowing is a shift each way rather than a branch on the sign, so the
      * loop body is the same instructions whatever the precision was. One of
      * the two counts is always zero. */
@@ -96,48 +99,67 @@ TARGET_AVX2 static void ycc_to_rgb_avx2(const uint16_t *interleaved,
     const __m256i crToG = _mm256_set1_epi32(CR_TO_G);
     const __m256i cbToB = _mm256_set1_epi32(CB_TO_B);
 
+    y16 = _mm_and_si128(_mm_srl_epi16(_mm_sll_epi16(y16, up), down), byte);
+    cb16 = _mm_and_si128(_mm_srl_epi16(_mm_sll_epi16(cb16, up), down), byte);
+    cr16 = _mm_and_si128(_mm_srl_epi16(_mm_sll_epi16(cr16, up), down), byte);
+
+    const __m256i y = _mm256_add_epi32(
+        _mm256_slli_epi32(_mm256_cvtepu16_epi32(y16), 16), half);
+    const __m256i cb = _mm256_sub_epi32(_mm256_cvtepu16_epi32(cb16), bias);
+    const __m256i cr = _mm256_sub_epi32(_mm256_cvtepu16_epi32(cr16), bias);
+
+    const __m128i r = pack(
+        _mm256_add_epi32(y, _mm256_mullo_epi32(cr, crToR)));
+    const __m128i g = pack(_mm256_add_epi32(
+        y, _mm256_add_epi32(_mm256_mullo_epi32(cb, cbToG),
+                            _mm256_mullo_epi32(cr, crToG))));
+    const __m128i b = pack(
+        _mm256_add_epi32(y, _mm256_mullo_epi32(cb, cbToB)));
+
+    _mm_storeu_si128(
+        (__m128i *)out,
+        _mm_or_si128(
+            _mm_or_si128(
+                _mm_shuffle_epi8(r, _mm_setr_epi8(0, N, N, 1, N, N, 2, N, N,
+                                                   3, N, N, 4, N, N, 5)),
+                _mm_shuffle_epi8(g, _mm_setr_epi8(N, 0, N, N, 1, N, N, 2, N,
+                                                   N, 3, N, N, 4, N, N))),
+            _mm_shuffle_epi8(b, _mm_setr_epi8(N, N, 0, N, N, 1, N, N, 2, N,
+                                               N, 3, N, N, 4, N))));
+    _mm_storel_epi64(
+        (__m128i *)(out + 16),
+        _mm_or_si128(
+            _mm_or_si128(
+                _mm_shuffle_epi8(r, _mm_setr_epi8(N, N, 6, N, N, 7, N, N, N,
+                                                   N, N, N, N, N, N, N)),
+                _mm_shuffle_epi8(g, _mm_setr_epi8(5, N, N, 6, N, N, 7, N, N,
+                                                   N, N, N, N, N, N, N))),
+            _mm_shuffle_epi8(b, _mm_setr_epi8(N, 5, N, N, 6, N, N, 7, N, N,
+                                               N, N, N, N, N, N))));
+}
+
+TARGET_AVX2 static void ycc_to_rgb_avx2(const uint16_t *interleaved,
+                                        ptrdiff_t count, int32_t left,
+                                        int32_t right, uint8_t *rgb) {
     for (ptrdiff_t i = 0; i < count; i += 8) {
         __m128i y16, cb16, cr16;
         deinterleave(interleaved + 3 * i, &y16, &cb16, &cr16);
+        convert8(y16, cb16, cr16, left, right, rgb + 3 * i);
+    }
+}
 
-        y16 = _mm_and_si128(_mm_srl_epi16(_mm_sll_epi16(y16, up), down), byte);
-        cb16 = _mm_and_si128(_mm_srl_epi16(_mm_sll_epi16(cb16, up), down), byte);
-        cr16 = _mm_and_si128(_mm_srl_epi16(_mm_sll_epi16(cr16, up), down), byte);
-
-        const __m256i y = _mm256_add_epi32(
-            _mm256_slli_epi32(_mm256_cvtepu16_epi32(y16), 16), half);
-        const __m256i cb = _mm256_sub_epi32(_mm256_cvtepu16_epi32(cb16), bias);
-        const __m256i cr = _mm256_sub_epi32(_mm256_cvtepu16_epi32(cr16), bias);
-
-        const __m128i r = pack(
-            _mm256_add_epi32(y, _mm256_mullo_epi32(cr, crToR)));
-        const __m128i g = pack(_mm256_add_epi32(
-            y, _mm256_add_epi32(_mm256_mullo_epi32(cb, cbToG),
-                                _mm256_mullo_epi32(cr, crToG))));
-        const __m128i b = pack(
-            _mm256_add_epi32(y, _mm256_mullo_epi32(cb, cbToB)));
-
-        uint8_t *out = rgb + 3 * i;
-        _mm_storeu_si128(
-            (__m128i *)out,
-            _mm_or_si128(
-                _mm_or_si128(
-                    _mm_shuffle_epi8(r, _mm_setr_epi8(0, N, N, 1, N, N, 2, N, N,
-                                                       3, N, N, 4, N, N, 5)),
-                    _mm_shuffle_epi8(g, _mm_setr_epi8(N, 0, N, N, 1, N, N, 2, N,
-                                                       N, 3, N, N, 4, N, N))),
-                _mm_shuffle_epi8(b, _mm_setr_epi8(N, N, 0, N, N, 1, N, N, 2, N,
-                                                   N, 3, N, N, 4, N))));
-        _mm_storel_epi64(
-            (__m128i *)(out + 16),
-            _mm_or_si128(
-                _mm_or_si128(
-                    _mm_shuffle_epi8(r, _mm_setr_epi8(N, N, 6, N, N, 7, N, N, N,
-                                                       N, N, N, N, N, N, N)),
-                    _mm_shuffle_epi8(g, _mm_setr_epi8(5, N, N, 6, N, N, 7, N, N,
-                                                       N, N, N, N, N, N, N))),
-                _mm_shuffle_epi8(b, _mm_setr_epi8(N, 5, N, N, 6, N, N, 7, N, N,
-                                                   N, N, N, N, N, N))));
+/* The planar form has nothing to pull apart: three loads and it is where the
+ * interleaved form gets to after nine shuffles. */
+TARGET_AVX2 static void ycc_planar_to_rgb_avx2(const uint16_t *y,
+                                               const uint16_t *cb,
+                                               const uint16_t *cr,
+                                               ptrdiff_t count, int32_t left,
+                                               int32_t right, uint8_t *rgb) {
+    for (ptrdiff_t i = 0; i < count; i += 8) {
+        convert8(_mm_loadu_si128((const __m128i *)(y + i)),
+                 _mm_loadu_si128((const __m128i *)(cb + i)),
+                 _mm_loadu_si128((const __m128i *)(cr + i)),
+                 left, right, rgb + 3 * i);
     }
 }
 
@@ -348,6 +370,27 @@ void jpeg_accel_rgb_to_ycc_avx2(const uint8_t *pixels, int32_t size, int32_t red
     }
 #endif
     rgb_to_ycc_scalar(pixels, size, red, green, blue, count, interleaved);
+}
+
+void jpeg_accel_ycc_planar_to_rgb_avx2(const uint16_t *y, const uint16_t *cb,
+                                       const uint16_t *cr, ptrdiff_t count,
+                                       int32_t shift, uint8_t *rgb) {
+    const int32_t left = shift < 0 ? -shift : 0;
+    const int32_t right = shift > 0 ? shift : 0;
+
+    ptrdiff_t done = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    done = count & ~(ptrdiff_t)7;
+    if (done > 0) {
+        ycc_planar_to_rgb_avx2(y, cb, cr, done, left, right, rgb);
+    }
+#endif
+    /* The tail, through the scalar form: at most seven pixels where the
+     * vector loop ran, so gathering them costs nothing that matters. */
+    for (ptrdiff_t i = done; i < count; ++i) {
+        const uint16_t pixel[3] = {y[i], cb[i], cr[i]};
+        ycc_to_rgb_scalar(pixel, 1, left, right, rgb + 3 * i);
+    }
 }
 
 void jpeg_accel_ycc_to_rgb_avx2(const uint16_t *interleaved, ptrdiff_t count,
