@@ -41,6 +41,31 @@ extension JPEG {
                 var i: Int = 0
                 while i < end {
                     var j: Int = i
+                    // Eight bytes at a time while none of them is 0xFF.
+                    //
+                    // The same test ``BitstreamWriter/drain()`` uses to decide
+                    // whether a word needs stuffing, read the other way round:
+                    // `(~w - 0x01..01) & w & 0x80..80` is nonzero exactly when
+                    // some byte of `w` is 0xFF. It is the standard zero-byte
+                    // test applied to the complement, and it is exact in both
+                    // directions — the writer's note records it being checked
+                    // against a byte-by-byte reference over every value of
+                    // every byte position.
+                    //
+                    // A false positive here would only send the scalar loop
+                    // below through a word it could have skipped; the scalar
+                    // loop is what actually finds the byte, so the fast path
+                    // never decides where a run ends.
+                    while j + 8 <= end {
+                        let word: UInt64 = UnsafeRawPointer(buffer.baseAddress! + j)
+                            .loadUnaligned(as: UInt64.self)
+                        guard (~word &- 0x0101_0101_0101_0101)
+                            & word & 0x8080_8080_8080_8080 == 0
+                        else {
+                            break
+                        }
+                        j += 8
+                    }
                     while j < end, buffer[j] != 0xFF {
                         j += 1
                     }
