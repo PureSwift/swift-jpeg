@@ -228,6 +228,23 @@ extension JPEG {
         public nonisolated(unsafe)
         static var forwardTransformQuantize: ForwardTransformQuantize? = nil
 
+        /// Reports which of a block's 64 coefficients are nonzero.
+        ///
+        /// Bit `i` of the result is set exactly when `block[i]` is not zero,
+        /// in the row-major order the block is stored in.
+        public typealias NonzeroMask = @convention(c) (
+            _ block: UnsafePointer<Int16>
+        ) -> UInt64
+
+        /// The nonzero-coefficient scan in use, or nil for none.
+        ///
+        /// The entropy encoder needs to know where a block's nonzero
+        /// coefficients are, and a typical block has a dozen among 64. Asked
+        /// one position at a time that is 63 tests; a vector compare answers
+        /// for sixteen positions at once. Nil means the engine's own loop.
+        public nonisolated(unsafe)
+        static var nonzeroMask: NonzeroMask? = nil
+
         /// A description of the installed kernels, for diagnostics.
         ///
         /// There is no way to tell from a decoded image which kernel produced
@@ -310,6 +327,7 @@ extension JPEG.Kernel {
         Self.upsamplePairs = nil
         Self.dequantizeInverseTransform = nil
         Self.forwardTransformQuantize = nil
+        Self.nonzeroMask = nil
         Self.description = "portable"
     }
 }
