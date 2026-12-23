@@ -376,6 +376,30 @@ extension JPEG {
     ///
     /// The same as the pointer form, with the lifetime and the bounds held by
     /// the compiler instead of by the caller.
+    /// Decodes a JPEG into rows the caller addresses directly.
+    ///
+    /// The form for a caller that already knows the image's size and has
+    /// its own idea of where each row goes — a C interface handing over a
+    /// pointer and a pitch. Row `y` is written at `rows + y * stride`, and
+    /// the stride may be negative: point `rows` at the last row of a buffer
+    /// and the image comes out bottom-up.
+    ///
+    /// Nothing here can check the memory. The caller guarantees that every
+    /// row of the decoded size — ``Info/size(scale:)`` says what that is —
+    /// lies inside something it owns.
+    @discardableResult
+    public static func decode(
+        _ bytes: [UInt8],
+        as format: PixelFormat = .rgb,
+        scale: Int = 8,
+        rows: UnsafeMutablePointer<UInt8>,
+        stride: Int
+    ) throws(JPEG.Failure) -> (width: Int, height: Int, metadata: [JPEG.Metadata]) {
+        let samples: JPEG.Decoded = try Self.samples(bytes, scale: scale)
+        samples.write(as: format, into: rows, stride: stride)
+        return (samples.width, samples.height, samples.metadata)
+    }
+
     @available(macOS 26.0, iOS 26.0, macCatalyst 26.0, tvOS 26.0, watchOS 26.0, visionOS 26.0, *)
     @discardableResult
     public static func decode(
