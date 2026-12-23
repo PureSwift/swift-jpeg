@@ -59,6 +59,9 @@ extension JPEG {
                 JPEG.Kernel.forwardTransform = jpeg_accel_fdct8_neon
                 JPEG.Kernel.colorTransform = jpeg_accel_ycc_to_rgb_neon
                 JPEG.Kernel.forwardColorTransform = jpeg_accel_rgb_to_ycc_neon
+                JPEG.Kernel.inverseTransformBytes = jpeg_accel_dequantize_idct8_bytes_neon
+                JPEG.Kernel.upsamplePairsBytes = jpeg_accel_upsample_pairs_bytes_neon
+                JPEG.Kernel.colorTransformBytes = jpeg_accel_ycc_rows_to_rgb_neon
                 JPEG.Kernel.description = "neon"
             } else {
                 JPEG.Kernel.reset()
