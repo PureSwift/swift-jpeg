@@ -45,6 +45,7 @@ extension JPEG {
                 JPEG.Kernel.forwardColorTransform = jpeg_accel_rgb_to_ycc_avx2
                 JPEG.Kernel.upsamplePairs = jpeg_accel_upsample_pairs_avx2
                 JPEG.Kernel.dequantizeInverseTransform = jpeg_accel_dequantize_idct8_avx2
+                JPEG.Kernel.forwardTransformQuantize = jpeg_accel_fdct8_quantize_avx2
                 JPEG.Kernel.description = "avx2"
             } else if jpeg_accel_neon_available() != 0 {
                 JPEG.Kernel.inverseTransform = jpeg_accel_idct8_neon
