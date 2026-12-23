@@ -279,6 +279,42 @@ void jpeg_accel_fdct8_neon(const uint16_t *JPEG_NONNULL samples,
     }
 }
 
+/* Dequantize and inverse-transform to eight rows of bytes, written where
+ * they belong: the eight-bit form a band decoder wants.
+ *
+ * The passes are the ones above. The store narrows twice with saturation,
+ * to a signed word and then an unsigned byte, which clamps to 0...255 as
+ * the sixteen-bit form's min and narrowing do. */
+void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
+                                            const uint16_t *JPEG_NONNULL factors,
+                                            uint8_t *JPEG_NONNULL rows,
+                                            ptrdiff_t stride) {
+    v8 d[8];
+    for (int i = 0; i < 8; i++) {
+        const int16x8_t level = vld1q_s16(levels + i * 8);
+        const uint16x8_t factor = vld1q_u16(factors + i * 8);
+        d[i].lo = vmulq_s32(
+            vmovl_s16(vget_low_s16(level)),
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(factor))));
+        d[i].hi = vmulq_s32(
+            vmovl_s16(vget_high_s16(level)),
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(factor))));
+    }
+
+    idct_pass(d, CONST_BITS - PASS_BITS);
+    transpose8(d);
+    idct_pass(d, CONST_BITS + PASS_BITS + 3);
+    transpose8(d);
+
+    const int32x4_t shift = vdupq_n_s32(128);
+    for (int i = 0; i < 8; i++) {
+        const int16x8_t words =
+            vcombine_s16(vqmovn_s32(vaddq_s32(d[i].lo, shift)),
+                         vqmovn_s32(vaddq_s32(d[i].hi, shift)));
+        vst1_u8(rows + i * stride, vqmovun_s16(words));
+    }
+}
+
 #else
 
 void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
@@ -289,6 +325,13 @@ void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
 void jpeg_accel_fdct8_neon(const uint16_t *JPEG_NONNULL samples,
                            int32_t precision, int32_t *JPEG_NONNULL coefficients) {
     (void)samples; (void)precision; (void)coefficients;
+}
+
+void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
+                                            const uint16_t *JPEG_NONNULL factors,
+                                            uint8_t *JPEG_NONNULL rows,
+                                            ptrdiff_t stride) {
+    (void)levels; (void)factors; (void)rows; (void)stride;
 }
 
 #endif
