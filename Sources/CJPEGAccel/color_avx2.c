@@ -207,9 +207,14 @@ TARGET_AVX2 static inline __m128i clamp16(__m256i v) {
                             _mm256_extracti128_si256(capped, 1));
 }
 
+/* One loop for both output layouts. With `cbRow` null the three components
+ * are interleaved into `interleaved`; otherwise that is the luma row and the
+ * other two have rows of their own. The arithmetic above the stores is
+ * shared, so the two layouts cannot hold different samples. */
 TARGET_AVX2 static void rgb_to_ycc_avx2(const uint8_t *pixels, int32_t size,
                                         int32_t red, int32_t green, int32_t blue,
-                                        ptrdiff_t count, uint16_t *interleaved) {
+                                        ptrdiff_t count, uint16_t *interleaved,
+                                        uint16_t *cbRow, uint16_t *crRow) {
     char low[16], high[16];
     channel_masks(size, red, low, high);
     const __m128i redLow = _mm_loadu_si128((const __m128i *)low);
@@ -266,6 +271,13 @@ TARGET_AVX2 static void rgb_to_ycc_avx2(const uint8_t *pixels, int32_t size,
             _mm256_srai_epi32(_mm256_add_epi32(blueDiff, half), 16), bias));
         const __m128i cr = clamp16(_mm256_add_epi32(
             _mm256_srai_epi32(_mm256_add_epi32(redDiff, half), 16), bias));
+
+        if (cbRow) {
+            _mm_storeu_si128((__m128i *)(interleaved + i), y);
+            _mm_storeu_si128((__m128i *)(cbRow + i), cb);
+            _mm_storeu_si128((__m128i *)(crRow + i), cr);
+            continue;
+        }
 
         /* Back to three-channel interleaved: the inverse of the deinterleave at
          * the top of this file, and forty-eight bytes exactly. */
@@ -362,7 +374,8 @@ void jpeg_accel_rgb_to_ycc_avx2(const uint8_t *pixels, int32_t size, int32_t red
     if (size == 3 || size == 4) {
         const ptrdiff_t vectored = count & ~(ptrdiff_t)7;
         if (vectored > 0) {
-            rgb_to_ycc_avx2(pixels, size, red, green, blue, vectored, interleaved);
+            rgb_to_ycc_avx2(pixels, size, red, green, blue, vectored, interleaved,
+                            0, 0);
         }
         rgb_to_ycc_scalar(pixels + (ptrdiff_t)size * vectored, size, red, green,
                           blue, count - vectored, interleaved + 3 * vectored);
@@ -370,6 +383,69 @@ void jpeg_accel_rgb_to_ycc_avx2(const uint8_t *pixels, int32_t size, int32_t red
     }
 #endif
     rgb_to_ycc_scalar(pixels, size, red, green, blue, count, interleaved);
+}
+
+void jpeg_accel_rgb_to_ycc_planar_avx2(const uint8_t *pixels, int32_t size,
+                                       int32_t red, int32_t green, int32_t blue,
+                                       ptrdiff_t count, uint16_t *y,
+                                       uint16_t *cb, uint16_t *cr) {
+    ptrdiff_t done = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    if (size == 3 || size == 4) {
+        done = count & ~(ptrdiff_t)7;
+        if (done > 0) {
+            rgb_to_ycc_avx2(pixels, size, red, green, blue, done, y, cb, cr);
+        }
+    }
+#endif
+    for (ptrdiff_t i = done; i < count; ++i) {
+        uint16_t pixel[3];
+        rgb_to_ycc_scalar(pixels + (ptrdiff_t)size * i, size, red, green, blue,
+                          1, pixel);
+        y[i] = pixel[0];
+        cb[i] = pixel[1];
+        cr[i] = pixel[2];
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+/* Eight boxes an iteration. The two rows are added lane for lane, and a
+ * multiply-add by ones then sums each adjacent pair of lanes into 32 bits —
+ * which is the horizontal half of the box. That instruction reads its lanes
+ * as signed, so a row sum has to stay under 1 << 15: hence the bound on the
+ * samples. */
+TARGET_AVX2 static void box_pairs_avx2(const uint16_t *above,
+                                       const uint16_t *below, ptrdiff_t count,
+                                       uint16_t *out) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    const __m256i two = _mm256_set1_epi32(2);
+    for (ptrdiff_t i = 0; i < count; i += 8) {
+        const __m256i rows = _mm256_add_epi16(
+            _mm256_loadu_si256((const __m256i *)(above + 2 * i)),
+            _mm256_loadu_si256((const __m256i *)(below + 2 * i)));
+        const __m256i boxes = _mm256_srli_epi32(
+            _mm256_add_epi32(_mm256_madd_epi16(rows, ones), two), 2);
+        _mm_storeu_si128((__m128i *)(out + i),
+                         _mm_packus_epi32(_mm256_castsi256_si128(boxes),
+                                          _mm256_extracti128_si256(boxes, 1)));
+    }
+}
+#endif
+
+void jpeg_accel_box_pairs_avx2(const uint16_t *above, const uint16_t *below,
+                               ptrdiff_t count, uint16_t *out) {
+    ptrdiff_t done = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    done = count & ~(ptrdiff_t)7;
+    if (done > 0) {
+        box_pairs_avx2(above, below, done, out);
+    }
+#endif
+    for (ptrdiff_t i = done; i < count; ++i) {
+        const int32_t total = (int32_t)above[2 * i] + above[2 * i + 1] +
+                              below[2 * i] + below[2 * i + 1];
+        out[i] = (uint16_t)((total + 2) >> 2);
+    }
 }
 
 void jpeg_accel_ycc_planar_to_rgb_avx2(const uint16_t *y, const uint16_t *cb,
