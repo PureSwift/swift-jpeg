@@ -298,3 +298,37 @@ extension JPEG.Table.Huffman {
         throw .decoding(.invalidEntropyCodedSymbol)
     }
 }
+
+extension JPEG.Table.Huffman {
+    /// How many `Int32`s ``flatten(into:)`` writes.
+    static var flatCount: Int { 256 + 18 + 18 + 1 + 256 }
+
+    /// Writes this table as one run of `Int32`s, for a decoder that wants a
+    /// single pointer to it.
+    ///
+    /// The fields are the ones ``symbol(in:)`` reads, laid end to end:
+    ///
+    /// -   256 lookup entries, symbol in bits 8 and up and code length below;
+    /// -   18 largest codes by length, with length 17 set so that every code
+    ///     compares at or below it — a search for a code's length then needs
+    ///     no bound of its own;
+    /// -   18 differences `offset - mincode` by length, so that a code plus
+    ///     its difference is the index of its symbol;
+    /// -   the number of symbols;
+    /// -   up to 256 symbols.
+    func flatten(into flat: UnsafeMutablePointer<Int32>) {
+        for i: Int in 0 ..< 256 {
+            flat[i] = .init(self.lookup[i])
+        }
+        for length: Int in 0 ... 16 {
+            flat[256 + length] = .init(self.maxcode[length])
+            flat[274 + length] = .init(self.offset[length] - self.mincode[length])
+        }
+        flat[256 + 17] = .max
+        flat[274 + 17] = 0
+        flat[292] = .init(self.values.count)
+        for i: Int in 0 ..< 256 {
+            flat[293 + i] = i < self.values.count ? .init(self.values[i]) : 0
+        }
+    }
+}
