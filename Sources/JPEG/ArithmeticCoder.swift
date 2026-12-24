@@ -37,7 +37,8 @@ extension JPEG.Arithmetic {
         }
 
         /// Reads the next byte, unstuffing and stopping at a marker.
-        private mutating func byte() -> Int32 {
+        @inline(never)
+        fileprivate mutating func byte() -> Int32 {
             guard !self.exhausted, self.index < self.bytes.count else {
                 self.exhausted = true
                 return 0
@@ -66,72 +67,112 @@ extension JPEG.Arithmetic {
             return 0xFF
         }
 
+        /// The interval, the offset and the count of bits left of the byte
+        /// last taken: what a decision reads and writes.
+        ///
+        /// Apart from the rest of the decoder for the reason the encoder's
+        /// are apart from the rest of it: see
+        /// ``JPEG/Arithmetic/Encoder/Registers``.
+        struct Registers {
+            var a: Int32
+            var c: Int32
+            var ct: Int
+            let states: UnsafePointer<UInt32>
+
+            /// Decodes one binary decision in the given context, taking
+            /// from `coder` each byte that falls due.
+            @inline(__always)
+            mutating func decode(_ context: inout Context, from coder: inout Decoder) -> Int {
+                // Renormalize first, per D.2.6, pulling in input as needed.
+                while self.a < 0x8000 {
+                    self.ct &-= 1
+                    if self.ct < 0 {
+                        self.c = self.c &<< 8 | coder.byte()
+                        self.ct &+= 8
+                        if self.ct < 0 {
+                            self.ct &+= 1
+                            if self.ct == 0 {
+                                // Two initial bytes are in; the interval is now
+                                // meaningful.
+                                self.a = 0x8000
+                            }
+                        }
+                    }
+                    self.a &<<= 1
+                }
+
+                // The sense *before* any update. The decoded symbol is defined
+                // relative to it, and the conditional exchange can flip the stored
+                // sense independently — so reading the answer back out of the new
+                // context gives the wrong bit exactly when the exchange fires.
+                let sense: UInt8 = context & 0x80
+                let more: Int = .init(sense >> 7)
+                let less: Int = more ^ 1
+                let state: UInt32 = self.states[.init(context & 0x7F)]
+                let qe: Int32 = .init(truncatingIfNeeded: state & 0xFFFF)
+
+                // What the context becomes after each kind of symbol. The less
+                // probable one's successor carries the exchange in its high bit.
+                var afterLess: UInt8 {
+                    sense ^ .init(truncatingIfNeeded: state &>> 24)
+                }
+                var afterMore: UInt8 {
+                    sense | .init(truncatingIfNeeded: state &>> 16)
+                }
+
+                var temp: Int32 = self.a &- qe
+                self.a = temp
+                temp &<<= Int32(truncatingIfNeeded: self.ct)
+
+                if self.c >= temp {
+                    self.c &-= temp
+                    // The offset fell in the lower subinterval. That normally means
+                    // the less probable symbol — unless the interval has shrunk
+                    // past the estimate, in which case the roles have exchanged.
+                    // The comparison uses the reduced width, so it must happen
+                    // before the width is replaced.
+                    let exchanged: Bool = self.a < qe
+                    self.a = qe
+                    context = exchanged ? afterMore : afterLess
+                    return exchanged ? more : less
+                }
+
+                if self.a < 0x8000 {
+                    let exchanged: Bool = self.a < qe
+                    context = exchanged ? afterLess : afterMore
+                    return exchanged ? less : more
+                }
+
+                // The interval is still wide enough to subdivide again, so nothing
+                // is renormalized and nothing re-estimated.
+                return more
+            }
+        }
+
+        /// The decoder's ``Registers``, to be held by a loop of decisions
+        /// and set again after it. Between the two the decoder's own are
+        /// stale, and nothing but ``Registers/decode(_:from:)`` may be asked
+        /// of it.
+        var registers: Registers {
+            @inline(__always)
+            get {
+                .init(a: self.a, c: self.c, ct: self.ct, states: self.states)
+            }
+            @inline(__always)
+            set {
+                self.a = newValue.a
+                self.c = newValue.c
+                self.ct = newValue.ct
+            }
+        }
+
         /// Decodes one binary decision in the given context.
         @inline(__always)
         public mutating func decode(_ context: inout Context) -> Int {
-            // Renormalize first, per D.2.6, pulling in input as needed.
-            while self.a < 0x8000 {
-                self.ct &-= 1
-                if self.ct < 0 {
-                    self.c = self.c &<< 8 | self.byte()
-                    self.ct &+= 8
-                    if self.ct < 0 {
-                        self.ct &+= 1
-                        if self.ct == 0 {
-                            // Two initial bytes are in; the interval is now
-                            // meaningful.
-                            self.a = 0x8000
-                        }
-                    }
-                }
-                self.a &<<= 1
-            }
-
-            // The sense *before* any update. The decoded symbol is defined
-            // relative to it, and the conditional exchange can flip the stored
-            // sense independently — so reading the answer back out of the new
-            // context gives the wrong bit exactly when the exchange fires.
-            let sense: UInt8 = context & 0x80
-            let more: Int = .init(sense >> 7)
-            let less: Int = more ^ 1
-            let state: UInt32 = self.states[.init(context & 0x7F)]
-            let qe: Int32 = .init(truncatingIfNeeded: state & 0xFFFF)
-
-            // What the context becomes after each kind of symbol. The less
-            // probable one's successor carries the exchange in its high bit.
-            var afterLess: UInt8 {
-                sense ^ .init(truncatingIfNeeded: state &>> 24)
-            }
-            var afterMore: UInt8 {
-                sense | .init(truncatingIfNeeded: state &>> 16)
-            }
-
-            var temp: Int32 = self.a &- qe
-            self.a = temp
-            temp &<<= Int32(truncatingIfNeeded: self.ct)
-
-            if self.c >= temp {
-                self.c &-= temp
-                // The offset fell in the lower subinterval. That normally means
-                // the less probable symbol — unless the interval has shrunk
-                // past the estimate, in which case the roles have exchanged.
-                // The comparison uses the reduced width, so it must happen
-                // before the width is replaced.
-                let exchanged: Bool = self.a < qe
-                self.a = qe
-                context = exchanged ? afterMore : afterLess
-                return exchanged ? more : less
-            }
-
-            if self.a < 0x8000 {
-                let exchanged: Bool = self.a < qe
-                context = exchanged ? afterLess : afterMore
-                return exchanged ? less : more
-            }
-
-            // The interval is still wide enough to subdivide again, so nothing
-            // is renormalized and nothing re-estimated.
-            return more
+            var registers: Registers = self.registers
+            let value: Int = registers.decode(&context, from: &self)
+            self.registers = registers
+            return value
         }
     }
 }
@@ -215,56 +256,107 @@ extension JPEG.Arithmetic {
             }
         }
 
+        /// The interval, the offset and the count of shifts left before a
+        /// byte is due: what a decision reads and writes.
+        ///
+        /// Apart from the rest of the encoder so that a loop of decisions
+        /// can hold them as its own, in registers, and put them back when it
+        /// is done: see ``registers``. The encoder itself is handed to that
+        /// loop by address, and what is reached through an address is read
+        /// from memory and written back to it for every decision. These
+        /// three are the chain each decision waits on the one before for.
+        struct Registers {
+            var a: Int32
+            var c: Int32
+            var ct: Int
+            let states: UnsafePointer<UInt32>
+
+            /// Encodes one binary decision in the given context, giving
+            /// `coder` each byte that falls due.
+            @inline(__always)
+            mutating func encode(
+                _ context: inout Context, _ value: Int, into coder: inout Encoder
+            ) {
+                let sense: UInt8 = context & 0x80
+                let state: UInt32 = self.states[.init(context & 0x7F)]
+                let qe: Int32 = .init(truncatingIfNeeded: state & 0xFFFF)
+
+                self.a &-= qe
+
+                if value != .init(sense >> 7) {
+                    // The less probable symbol. The interval exchange below
+                    // affects only the arithmetic; the state always advances
+                    // along the LPS path, because the encoder knows what it
+                    // just wrote.
+                    if self.a >= qe {
+                        self.c &+= self.a
+                        self.a = qe
+                    }
+                    context = sense ^ .init(truncatingIfNeeded: state &>> 24)
+                } else {
+                    if self.a >= 0x8000 {
+                        // Still a usable interval, so nothing to renormalize
+                        // and nothing to re-estimate.
+                        return
+                    }
+                    if self.a < qe {
+                        self.c &+= self.a
+                        self.a = qe
+                    }
+                    context = sense | .init(truncatingIfNeeded: state &>> 16)
+                }
+
+                repeat {
+                    self.a &<<= 1
+                    self.c &<<= 1
+                    self.ct &-= 1
+                    if self.ct == 0 {
+                        coder.put(self.c &>> 19)
+                        self.c &= 0x7FFFF
+                        self.ct &+= 8
+                    }
+                } while self.a < 0x8000
+            }
+        }
+
+        /// The encoder's ``Registers``, to be held by a loop of decisions
+        /// and set again after it. Between the two the encoder's own are
+        /// stale, and nothing but ``Registers/encode(_:_:into:)`` may be
+        /// asked of it.
+        var registers: Registers {
+            @inline(__always)
+            get {
+                .init(a: self.a, c: self.c, ct: self.ct, states: self.states)
+            }
+            @inline(__always)
+            set {
+                self.a = newValue.a
+                self.c = newValue.c
+                self.ct = newValue.ct
+            }
+        }
+
+        /// Takes the byte, and the carry above it, that eight shifts have
+        /// pushed out of the offset.
+        @inline(never)
+        fileprivate mutating func put(_ temp: Int32) {
+            if temp > 0xFF {
+                self.carry()
+                self.buffer = .init(temp & 0xFF)
+            } else if temp == 0xFF {
+                self.stacked &+= 1
+            } else {
+                self.settle()
+                self.buffer = .init(temp & 0xFF)
+            }
+        }
+
         /// Encodes one binary decision in the given context.
         @inline(__always)
         public mutating func encode(_ context: inout Context, _ value: Int) {
-            let sense: UInt8 = context & 0x80
-            let state: UInt32 = self.states[.init(context & 0x7F)]
-            let qe: Int32 = .init(truncatingIfNeeded: state & 0xFFFF)
-
-            self.a &-= qe
-
-            if value != .init(sense >> 7) {
-                // The less probable symbol. The interval exchange below affects
-                // only the arithmetic; the state always advances along the LPS
-                // path, because the encoder knows what it just wrote.
-                if self.a >= qe {
-                    self.c &+= self.a
-                    self.a = qe
-                }
-                context = sense ^ .init(truncatingIfNeeded: state &>> 24)
-            } else {
-                if self.a >= 0x8000 {
-                    // Still a usable interval, so nothing to renormalize and
-                    // nothing to re-estimate.
-                    return
-                }
-                if self.a < qe {
-                    self.c &+= self.a
-                    self.a = qe
-                }
-                context = sense | .init(truncatingIfNeeded: state &>> 16)
-            }
-
-            repeat {
-                self.a &<<= 1
-                self.c &<<= 1
-                self.ct &-= 1
-                if self.ct == 0 {
-                    let temp: Int32 = self.c &>> 19
-                    if temp > 0xFF {
-                        self.carry()
-                        self.buffer = .init(temp & 0xFF)
-                    } else if temp == 0xFF {
-                        self.stacked &+= 1
-                    } else {
-                        self.settle()
-                        self.buffer = .init(temp & 0xFF)
-                    }
-                    self.c &= 0x7FFFF
-                    self.ct &+= 8
-                }
-            } while self.a < 0x8000
+            var registers: Registers = self.registers
+            registers.encode(&context, value, into: &self)
+            self.registers = registers
         }
 
         /// Flushes the coder and returns the finished data.
