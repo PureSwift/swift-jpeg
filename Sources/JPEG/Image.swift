@@ -856,7 +856,7 @@ extension JPEG {
         stream: inout Destination
     ) throws(JPEG.Failure) where Destination: JPEG.Bytestream.Destination {
         let gray: Bool = image.format.isGray || options.subsampling == .gray
-        if !gray {
+        do {
             let encoded: Bool = try image.pixels.withUnsafeBufferPointer {
                 (pixels) throws(JPEG.Failure) -> Bool in
                 // The common case, a row of MCUs at a time: see
@@ -872,6 +872,9 @@ extension JPEG {
                     stream: &stream
                 ) {
                     return true
+                }
+                guard !gray else {
+                    return false
                 }
                 return try Self.encode(
                     planesOf: pixels.baseAddress!,
@@ -934,7 +937,7 @@ extension JPEG {
         precondition(pixels.count >= stride * (height - 1) + width * format.size)
 
         let gray: Bool = format.isGray || options.subsampling == .gray
-        if !gray, try JPEG.BandEncoder.encode(
+        if try JPEG.BandEncoder.encode(
             pixels: pixels.baseAddress!.assumingMemoryBound(to: UInt8.self),
             width: width,
             height: height,
