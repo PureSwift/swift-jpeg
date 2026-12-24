@@ -298,4 +298,30 @@ void jpeg_accel_ycc_rows_to_rgb_neon(const uint8_t *JPEG_NONNULL y,
                                      ptrdiff_t count,
                                      uint8_t *JPEG_NONNULL rgb);
 
+/* Eight-bit forms for an image encoded a band at a time: pixels to a run
+ * each of Y, Cb and Cr; two rows averaged in two by two boxes, `2 * count`
+ * samples of each read and `count` written; and the fused forward transform
+ * and quantizer from eight rows of bytes, `stride` apart. Each reads and
+ * writes exactly what it is given. */
+void jpeg_accel_rgb_rows_to_ycc_avx2(const uint8_t *JPEG_NONNULL pixels,
+                                     int32_t size,
+                                     int32_t red,
+                                     int32_t green,
+                                     int32_t blue,
+                                     ptrdiff_t count,
+                                     uint8_t *JPEG_NONNULL y,
+                                     uint8_t *JPEG_NONNULL cb,
+                                     uint8_t *JPEG_NONNULL cr);
+
+void jpeg_accel_box_pairs_bytes_avx2(const uint8_t *JPEG_NONNULL above,
+                                     const uint8_t *JPEG_NONNULL below,
+                                     ptrdiff_t count,
+                                     uint8_t *JPEG_NONNULL out);
+
+void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
+                                          ptrdiff_t stride,
+                                          const uint32_t *JPEG_NONNULL multipliers,
+                                          const uint32_t *JPEG_NONNULL addends,
+                                          int16_t *JPEG_NONNULL levels);
+
 #endif
