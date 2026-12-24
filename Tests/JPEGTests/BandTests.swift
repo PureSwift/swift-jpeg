@@ -360,7 +360,7 @@ extension AccelerateTests {
 
     @Test(
         "bands decode to the tiers' pixels",
-        arguments: [false, true], [JPEG.Subsampling.s444, .s420, .gray]
+        arguments: [false, true], [JPEG.Subsampling.s444, .s422, .s420, .gray]
     )
     func bands(_ accelerated: Bool, _ subsampling: JPEG.Subsampling) throws {
         if accelerated {
@@ -431,7 +431,7 @@ extension AccelerateTests {
     /// The entry point that writes into a caller's rows: at a stride wider
     /// than the row, where the padding is not the decoder's to touch, and
     /// at a negative one, which is an image written bottom row first.
-    @Test("bands write a caller's rows at any stride", arguments: [JPEG.Subsampling.s444, .s420])
+    @Test("bands write a caller's rows at any stride", arguments: [JPEG.Subsampling.s444, .s422, .s420])
     func bandsIntoRows(_ subsampling: JPEG.Subsampling) throws {
         let (width, height): (Int, Int) = (45, 38)
         let bytes: [UInt8] = try Self.file(width: width, height: height, subsampling: subsampling)
@@ -472,7 +472,7 @@ extension AccelerateTests {
     /// — and the errors compared are its own.
     @Test(
         "bands fail as the tiers fail",
-        arguments: [JPEG.Subsampling.s444, .s420, .gray], [0, 3]
+        arguments: [JPEG.Subsampling.s444, .s422, .s420, .gray], [0, 3]
     )
     func bandsOnDamage(_ subsampling: JPEG.Subsampling, _ restartInterval: Int) throws {
         let bytes: [UInt8] = try Self.file(
@@ -550,14 +550,14 @@ extension AccelerateTests {
             return .init(try Data(contentsOf: url))
         }
         for name: String in [
-            "full", "subsampled", "gray", "restarts", "progressive", "progressive-gray",
+            "full", "subsampled", "wide", "gray", "restarts", "progressive", "progressive-gray",
         ] {
             #expect(JPEG.BandDecoder(try fixture(name)) != nil, "\(name)")
         }
-        for name: String in ["wide", "ref-arith"] {
+        for name: String in ["ref-arith"] {
             #expect(JPEG.BandDecoder(try fixture(name)) == nil, "\(name)")
         }
-        #expect(JPEG.BandDecoder(try Self.file(width: 40, height: 40, subsampling: .s422)) == nil)
+        #expect(JPEG.BandDecoder(try Self.file(width: 40, height: 40, subsampling: .s422)) != nil)
 
         // A file that does not end with its scan: truncated anywhere, or
         // with something after the scan that is not the EOI.
@@ -756,9 +756,7 @@ extension AccelerateTests {
             }
             read += inPlace ? 1 : 0
         }
-        if subsampling != .s422 {
-            #expect(read > variants.count / 2)
-        }
+        #expect(read > variants.count / 2)
     }
 
     // MARK: encoding
