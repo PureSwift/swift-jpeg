@@ -315,6 +315,55 @@ void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
     }
 }
 
+/* The forward transform and the quantizer in one, from eight rows of bytes:
+ * what a band encoder wants of a block.
+ *
+ * The passes are the ones above. A coefficient is then divided by its
+ * factor as a multiplication by a reciprocal: the magnitude plus an addend,
+ * times a 32-bit multiplier, the high half of the 64-bit product kept and
+ * the sign put back. The widening multiply takes two lanes at a time. */
+static inline int32x4_t quantize4(int32x4_t value, uint32x4_t multiplier,
+                                  uint32x4_t addend) {
+    const uint32x4_t numerator =
+        vaddq_u32(vreinterpretq_u32_s32(vabsq_s32(value)), addend);
+    const uint32x4_t magnitude = vcombine_u32(
+        vshrn_n_u64(vmull_u32(vget_low_u32(numerator), vget_low_u32(multiplier)),
+                    32),
+        vshrn_n_u64(vmull_high_u32(numerator, multiplier), 32));
+    const int32x4_t sign = vshrq_n_s32(value, 31);
+    return vsubq_s32(veorq_s32(vreinterpretq_s32_u32(magnitude), sign), sign);
+}
+
+void jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
+                                          ptrdiff_t stride,
+                                          const uint32_t *JPEG_NONNULL multipliers,
+                                          const uint32_t *JPEG_NONNULL addends,
+                                          int16_t *JPEG_NONNULL levels) {
+    const int16x8_t level = vdupq_n_s16(128);
+    v8 d[8];
+    for (int i = 0; i < 8; i++) {
+        const int16x8_t raw = vsubq_s16(
+            vreinterpretq_s16_u16(vmovl_u8(vld1_u8(samples + i * stride))),
+            level);
+        d[i].lo = vmovl_s16(vget_low_s16(raw));
+        d[i].hi = vmovl_high_s16(raw);
+    }
+
+    transpose8(d);
+    fdct_pass(d, CONST_BITS - PASS_BITS, PASS_BITS);
+    transpose8(d);
+    fdct_pass(d, CONST_BITS + PASS_BITS + SCALE_BITS, -(PASS_BITS + SCALE_BITS));
+
+    for (int i = 0; i < 8; i++) {
+        const int32x4_t lo = quantize4(d[i].lo, vld1q_u32(multipliers + i * 8),
+                                       vld1q_u32(addends + i * 8));
+        const int32x4_t hi =
+            quantize4(d[i].hi, vld1q_u32(multipliers + i * 8 + 4),
+                      vld1q_u32(addends + i * 8 + 4));
+        vst1q_s16(levels + i * 8, vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)));
+    }
+}
+
 #else
 
 void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
@@ -332,6 +381,14 @@ void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
                                             uint8_t *JPEG_NONNULL rows,
                                             ptrdiff_t stride) {
     (void)levels; (void)factors; (void)rows; (void)stride;
+}
+
+void jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
+                                          ptrdiff_t stride,
+                                          const uint32_t *JPEG_NONNULL multipliers,
+                                          const uint32_t *JPEG_NONNULL addends,
+                                          int16_t *JPEG_NONNULL levels) {
+    (void)samples; (void)stride; (void)multipliers; (void)addends; (void)levels;
 }
 
 #endif
