@@ -229,6 +229,36 @@ extension JPEG.BitstreamWriter {
                 }
             }
         }
+
+        /// Pads to a whole byte with ones and writes out every bit held,
+        /// which is what ends an entropy coded segment.
+        ///
+        /// What ``JPEG/BitstreamWriter/finish()`` does, for a sink that is
+        /// written into a caller's buffer and not into the writer's array.
+        /// At most five bytes are held, and each may be stuffed.
+        mutating func finish() {
+            let remainder: Int = self.count & 7
+            if remainder > 0 {
+                let padding: Int = 8 - remainder
+                self.accumulator = self.accumulator &<< UInt64(padding)
+                    | ((1 &<< UInt64(padding)) &- 1)
+                self.count += padding
+            }
+            while self.count >= 8 {
+                self.count -= 8
+                let byte: UInt8 = .init(
+                    truncatingIfNeeded: self.accumulator &>> UInt64(self.count)
+                )
+                self.cursor.pointee = byte
+                self.cursor += 1
+                if byte == 0xFF {
+                    self.cursor.pointee = 0x00
+                    self.cursor += 1
+                }
+            }
+            self.accumulator = 0
+            self.count = 0
+        }
     }
 
     /// Runs `body` on a sink holding this writer's state, then takes back
