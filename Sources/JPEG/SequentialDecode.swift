@@ -60,34 +60,48 @@ extension JPEG.Bitstream {
                     return
                 }
             }
-            self.refillSlowly()
+            // By value and back. Handed to a function by address, a reader
+            // lives in memory from then on, and the loop that decodes with
+            // it reads and writes it there for every symbol: the bits and
+            // their count are the one chain of work a symbol cannot do out
+            // of order, and a store and a load in it is most of the chain.
+            (self.next, self.bits, self.count) = Self.refillSlowly(
+                self.next, self.end, self.bits, self.count
+            )
         }
 
         /// A byte at a time, for the end of the data and around a `0xFF`.
         @inline(never)
-        mutating func refillSlowly() {
-            while self.count <= 48 {
-                guard self.next < self.end else {
+        private static func refillSlowly(
+            _ next: UnsafePointer<UInt8>,
+            _ end: UnsafePointer<UInt8>,
+            _ bits: UInt64,
+            _ count: Int
+        ) -> (UnsafePointer<UInt8>, UInt64, Int) {
+            var (next, bits, count): (UnsafePointer<UInt8>, UInt64, Int) = (next, bits, count)
+            while count <= 48 {
+                guard next < end else {
                     // Zeros from here on, as many as are asked for.
-                    self.count = 64
-                    return
+                    count = 64
+                    break
                 }
-                let byte: UInt8 = self.next.pointee
-                self.next += 1
-                self.bits |= UInt64(byte) &<< UInt64(56 &- self.count)
-                self.count &+= 8
+                let byte: UInt8 = next.pointee
+                next += 1
+                bits |= UInt64(byte) &<< UInt64(56 &- count)
+                count &+= 8
 
-                if byte == 0xFF, self.next < self.end {
+                if byte == 0xFF, next < end {
                     // A zero after 0xFF is stuffing and is dropped. Anything
                     // else is kept, and not looked at again.
-                    let following: UInt8 = self.next.pointee
-                    self.next += 1
+                    let following: UInt8 = next.pointee
+                    next += 1
                     if following != 0x00 {
-                        self.bits |= UInt64(following) &<< UInt64(56 &- self.count)
-                        self.count &+= 8
+                        bits |= UInt64(following) &<< UInt64(56 &- count)
+                        count &+= 8
                     }
                 }
             }
+            return (next, bits, count)
         }
 
         /// Drops `count` bits, which must be valid and fewer than 64.
