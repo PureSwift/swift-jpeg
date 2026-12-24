@@ -112,7 +112,7 @@ awk -v arch="$(uname -m)" -v floors="$root/Conformance/benchmark.floor" '
                 failed = 1
             }
         }
-        printf "ratio          %-6s %s %.2f of libjpeg-turbo%s\n", name, direction, ratio, verdict
+        printf "ratio          %-10s %s %.2f of libjpeg-turbo%s\n", name, direction, ratio, verdict
     }
     END {
         for (i = 1; i <= cases; ++i) {
