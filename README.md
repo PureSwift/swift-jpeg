@@ -269,7 +269,9 @@ Those are from one run of the CI performance job, on GitHub's hosted runners,
 where the times behind the first row were 2.6 ms against 2.8 to decode and
 2.4 ms against 2.5 to encode at 4:2:0. The ratio moves with the processor the
 runner happens to be: across runs the x86_64 figures have ranged from 0.90 to
-1.21, and the lowest of them is always the 4:2:0 encode on an Intel machine.
+1.21, and the lowest of them is always the 4:2:0 encode on an Intel machine,
+which read 0.92 until the AVX2 forward transform was moved to sixteen-bit lanes
+and 0.96 on the same model of processor after.
 `Conformance/benchmark.floor` holds every case on both architectures at 0.90,
 and the job fails when one falls more than noise below it.
 `Conformance/benchmark.sh` reproduces the comparison wherever libjpeg-turbo is
@@ -286,14 +288,41 @@ The times behind the first of those rows were 6.3 ms against 8.0 to decode and
 9.1 ms against 16.0 to encode at 4:2:0. Before progressive files had paths of
 their own the same comparison, on a desktop machine, gave 0.39 and 0.25.
 
+The other two samplings an image is commonly given, chroma halved across only
+and no chroma at all, from one run of the same job. The gray cases are given
+one sample a pixel and asked for one back:
+
+| | 4:2:2 decode | 4:2:2 encode | gray decode | gray encode |
+| --- | --- | --- | --- | --- |
+| x86_64, AVX2, baseline | 1.10 | 0.94 | 1.22 | 1.31 |
+| x86_64, AVX2, progressive | 1.28 | 1.66 | 1.29 | 1.73 |
+| aarch64, NEON, baseline | 0.96 | 0.89 | 1.08 | 1.15 |
+| aarch64, NEON, progressive | 1.12 | 1.71 | 1.12 | 1.88 |
+
+Before these had band paths the baseline row read, on a desktop machine, 0.35,
+0.22, 1.12 and 0.41.
+
 That is the common case and not every case. It covers eight-bit images, baseline
-or progressive, gray or three-component at 4:4:4 or 4:2:0, which go through the
-band-at-a-time paths described below when they are decoded, and when they are
-encoded from colour pixels. Arithmetic-coded, lossless and wider-sample images, and
-the other samplings, go through the general tiers, which are what the rest of
-this section mostly describes. How those compare with libjpeg-turbo is not
-measured: the comparison uses the 2.x API, which is all the library CI installs
-has, and it cannot ask for them.
+or progressive, gray or three-component at 4:4:4, 4:2:2 or 4:2:0, which go
+through the band-at-a-time paths described below. Arithmetic-coded, lossless and
+wider-sample images, the rarer samplings, and baseline files with Huffman tables
+built for the image go through the general tiers, which are what the rest of
+this section mostly describes.
+
+Those are measured too, by a second program, `Conformance/benchmark3.c`, since
+the 2.x API cannot ask for them. The job builds libjpeg-turbo 3.1.3 with its
+SIMD to run it against. From the same run:
+
+| | arithmetic | arithmetic, progressive | 12-bit | 12-bit, progressive | lossless | lossless, 16-bit |
+| --- | --- | --- | --- | --- | --- | --- |
+| x86_64 decode | 0.61 | 0.50 | 0.86 | 0.49 | 0.24 | 0.28 |
+| x86_64 encode | 0.63 | 0.71 | 0.68 | 0.42 | 0.18 | 0.19 |
+| aarch64 decode | 0.48 | 0.39 | 0.64 | 0.39 | 0.22 | 0.25 |
+| aarch64 encode | 0.49 | 0.57 | 0.46 | 0.44 | 0.12 | 0.13 |
+
+Nothing has been done for these but measure them, and the floor file holds them
+where they are so that they do not slip. The lossless coder is the furthest
+off: it spends several hundred instructions on a sample.
 
 It started somewhere else. The first measurement of this library through the C
 ABI was 310× slower than libjpeg-turbo, and the first round of work brought
