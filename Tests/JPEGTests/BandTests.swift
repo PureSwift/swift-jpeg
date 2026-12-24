@@ -553,6 +553,68 @@ extension AccelerateTests {
         #expect(JPEG.BandDecoder(whole) == nil)
     }
 
+    /// A block whose last coefficient is coded after a run that carries it
+    /// past the end, by a code short enough for the decoder's table of
+    /// whole coefficients: the one error that table can meet itself.
+    ///
+    /// Damage at random does not find this. Garbage in a scan nearly
+    /// always meets an end of block long before it has coded 63
+    /// coefficients, so the scan here is written out by hand, in the
+    /// standard luminance tables: a DC difference of nothing, `00`; then
+    /// `00` and a bit, a coefficient of one or minus one with no zeros
+    /// before it, for as many positions as wanted; then `1100` and a bit,
+    /// the same after one zero.
+    @Test("bands report a run off the end of a block as the tiers do", arguments: [61, 62, 63])
+    func bandsOnOverrun(_ filled: Int) throws {
+        let file: [UInt8] = try JPEG.encode(
+            .init(width: 8, height: 8, format: .gray, pixels: .init(repeating: 128, count: 64))
+        )
+        var start: Int = 0
+        for i: Int in 0 ..< file.count - 1 where file[i] == 0xFF && file[i + 1] == 0xDA {
+            start = i + 2 + (Int(file[i + 2]) << 8 | Int(file[i + 3]))
+        }
+        try #require(start > 0)
+
+        var bits: String = "00"
+        for position: Int in 0 ..< filled {
+            bits += position % 3 == 0 ? "000" : "001"
+        }
+        // One zero and then a coefficient: the last place if 61 are
+        // filled, one past it if 62. With all 63 filled there is nothing
+        // left to code, and what follows is the padding.
+        if filled < 63 {
+            bits += "11000"
+        }
+        while bits.count % 8 != 0 {
+            bits += "1"
+        }
+        var scan: [UInt8] = []
+        var index: String.Index = bits.startIndex
+        while index < bits.endIndex {
+            let next: String.Index = bits.index(index, offsetBy: 8)
+            let byte: UInt8 = try #require(.init(bits[index ..< next], radix: 2))
+            scan.append(byte)
+            if byte == 0xFF {
+                scan.append(0x00)
+            }
+            index = next
+        }
+        let made: [UInt8] = .init(file[..<start]) + scan + [0xFF, 0xD9]
+        try #require(JPEG.BandDecoder(made) != nil)
+
+        func outcome(bands: Bool) -> String {
+            do {
+                return "pixels \(try Self.pixels(made, as: .rgb, bands: bands))"
+            } catch {
+                return "error \(error)"
+            }
+        }
+        let expected: String = outcome(bands: false)
+        #expect(outcome(bands: true) == expected)
+        // That the three cases are the three meant.
+        #expect(expected.hasPrefix("error") == (filled == 62))
+    }
+
     // MARK: a file read where it lies
 
     /// Decodes a file held as memory, through the entry point that takes
