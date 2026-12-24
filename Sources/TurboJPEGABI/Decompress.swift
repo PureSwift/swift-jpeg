@@ -2,6 +2,23 @@ import CTurboJPEG
 import JPEG
 
 extension Instance {
+    /// The file's headers as an array: the file as far as the header of
+    /// its first scan, which is all that anything reading headers looks
+    /// at, or the whole of it when where that ends is not plain.
+    ///
+    /// A caller hands over memory and the parsers here read arrays. Making
+    /// an array of the whole file each time anything wanted to know its
+    /// dimensions copied the scan data, nearly all of the file, to read a
+    /// few hundred bytes of it — and the documented calling pattern is a
+    /// header call and then a decompress call, each of which did.
+    static func headers(_ jpegBuf: UnsafePointer<UInt8>, _ jpegSize: Int) -> [UInt8] {
+        let bytes: UnsafeBufferPointer<UInt8> = .init(start: jpegBuf, count: jpegSize)
+        guard let length: Int = JPEG.headerLength(of: bytes) else {
+            return .init(bytes)
+        }
+        return .init(bytes[..<length])
+    }
+
     /// Reads a JPEG's header and records what it said, without decoding it.
     ///
     /// Everything ``tj3DecompressHeader`` has to report comes out of the frame
@@ -24,7 +41,7 @@ extension Instance {
         _ jpegBuf: UnsafePointer<UInt8>,
         _ jpegSize: Int
     ) throws {
-        let bytes: [UInt8] = .init(UnsafeBufferPointer(start: jpegBuf, count: jpegSize))
+        let bytes: [UInt8] = Self.headers(jpegBuf, jpegSize)
 
         var stream: JPEG.Bytestream.Cursor = .init(bytes)
         try stream.start()
@@ -142,8 +159,7 @@ extension Instance {
         guard self.croppingRegion == nil else {
             return false
         }
-        let bytes: [UInt8] = .init(UnsafeBufferPointer(start: jpegBuf, count: jpegSize))
-        let info: JPEG.Info = try JPEG.inspect(bytes)
+        let info: JPEG.Info = try JPEG.inspect(Self.headers(jpegBuf, jpegSize))
         if case .lossless = info.process {
             return false
         }
@@ -174,7 +190,7 @@ extension Instance {
         // Bottom-up is the same rows at a negative stride from the last one.
         let flip: Bool = self.parameter(TJPARAM_BOTTOMUP) != 0
         try JPEG.decode(
-            bytes,
+            UnsafeBufferPointer(start: jpegBuf, count: jpegSize),
             as: format.isGray
                 ? .gray
                 : .init(
