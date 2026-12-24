@@ -523,14 +523,16 @@ TARGET_AVX2 static inline void fdct_pass_words(__m256i *d, int drop,
  * of no more than four of those. So the passes are `fdct_pass_words`, and
  * the coefficients are packed to words and quantized sixteen at a time.
  *
- * The quantizer multiplies the magnitude plus its addend, `n`, by a 32-bit
- * reciprocal and keeps the high half of the product. The reciprocal comes
- * in halves `h` and `l`, and
+ * The quantizer is two multiplications that each keep a high half. With
+ * `n` the magnitude plus its addend, the table gives a multiplier and a
+ * scale for which
  *
- *     (n * (h << 16 | l)) >> 32  ==  (n * h + ((n * l) >> 16)) >> 16
+ *     ((n * multiplier >> 13) * scale) >> 15
  *
- * which in words is the high half of `n * h`, and one more when adding the
- * high half of `n * l` to its low half carries.
+ * is `n` divided by the factor. `n` is under 4096, so sixteen times it
+ * still fits a word, and the high half of that by the multiplier is the
+ * product less twelve bits; the high half of that by the scale drops one
+ * more with the scale's fifteen.
  *
  * The levels are then put in zigzag order, which is the order they are
  * coded in, and the ones that are not zero are marked in the mask handed
@@ -558,31 +560,22 @@ uint64_t jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL sample
     fdct_pass_words(d, CONST_BITS + PASS_BITS + SCALE_BITS,
                     -(PASS_BITS + SCALE_BITS));
 
-    const __m256i one = _mm256_set1_epi16(1);
     __m128i r[8];
     for (int i = 0; i < 4; i++) {
         /* Two rows to a register. The pack interleaves their halves and
          * the permute puts them back in order. */
         const __m256i value = _mm256_permute4x64_epi64(
             _mm256_packs_epi32(d[2 * i], d[2 * i + 1]), 0xD8);
-        const __m256i high =
+        const __m256i multiplier =
             _mm256_loadu_si256((const __m256i *)(reciprocals + i * 16));
-        const __m256i low =
+        const __m256i scale =
             _mm256_loadu_si256((const __m256i *)(reciprocals + 64 + i * 16));
         const __m256i addend =
             _mm256_loadu_si256((const __m256i *)(reciprocals + 128 + i * 16));
 
         const __m256i n = _mm256_add_epi16(_mm256_abs_epi16(value), addend);
-        const __m256i top = _mm256_mulhi_epu16(n, high);
-        const __m256i bottom = _mm256_mullo_epi16(n, high);
-        const __m256i sum =
-            _mm256_add_epi16(bottom, _mm256_mulhi_epu16(n, low));
-        /* All ones where the sum did not wrap: it is then no less than
-         * what was added to. One, plus that, is the carry. */
-        const __m256i kept =
-            _mm256_cmpeq_epi16(_mm256_min_epu16(sum, bottom), bottom);
-        const __m256i magnitude =
-            _mm256_add_epi16(_mm256_add_epi16(top, one), kept);
+        const __m256i magnitude = _mm256_mulhi_epu16(
+            _mm256_mulhi_epu16(_mm256_slli_epi16(n, 4), multiplier), scale);
         const __m256i signed16 = _mm256_sign_epi16(magnitude, value);
         r[2 * i] = _mm256_castsi256_si128(signed16);
         r[2 * i + 1] = _mm256_extracti128_si256(signed16, 1);
