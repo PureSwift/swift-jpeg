@@ -549,10 +549,12 @@ extension AccelerateTests {
             )
             return .init(try Data(contentsOf: url))
         }
-        for name: String in ["full", "subsampled", "gray", "restarts"] {
+        for name: String in [
+            "full", "subsampled", "gray", "restarts", "progressive", "progressive-gray",
+        ] {
             #expect(JPEG.BandDecoder(try fixture(name)) != nil, "\(name)")
         }
-        for name: String in ["progressive", "progressive-gray", "ref-arith"] {
+        for name: String in ["wide", "ref-arith"] {
             #expect(JPEG.BandDecoder(try fixture(name)) == nil, "\(name)")
         }
         #expect(JPEG.BandDecoder(try Self.file(width: 40, height: 40, subsampling: .s422)) == nil)
