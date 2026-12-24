@@ -1089,12 +1089,18 @@ extension AccelerateTests {
                 if index % 4 == 0 {
                     options.metadata = [.comment(data: [UInt8]("bands".utf8))]
                 }
+                // And tables built for the image, which is another encoder:
+                // the blocks kept, their symbols counted, and then coded.
+                for optimize: Bool in [false, true] {
+                options.optimizeHuffman = optimize
 
                 let expected: [UInt8] = try Self.encoded(image, options, bands: false)
                 let actual: [UInt8] = try Self.encoded(image, options, bands: true)
                 cases += 1
                 if actual != expected {
-                    mismatches.append("\(width)x\(height) q\(quality) r\(restartInterval)")
+                    mismatches.append(
+                        "\(width)x\(height) q\(quality) r\(restartInterval) o\(optimize)"
+                    )
                 }
                 // A small file does not keep the room it was written in.
                 if actual.count < 1 << 16, actual.capacity > 2 * actual.count + 64 {
@@ -1113,10 +1119,49 @@ extension AccelerateTests {
                 if wrote, direct == expected {
                     taken += 1
                 }
+                }
             }
         }
         #expect(mismatches.isEmpty, "\(mismatches.prefix(8))")
         #expect(taken == cases)
+    }
+
+    /// Blocks whose only coefficients are at the far end of the zigzag
+    /// order, which are coded after runs of more than thirty-one zeros:
+    /// two or three of the symbol for sixteen before the coefficient. How
+    /// many there are decides the tables built for the image, so a count
+    /// that is off writes another file.
+    @Test("bands count long runs of zeros for the tables they build")
+    func bandsCountLongRuns() throws {
+        // A scene, for symbols of every kind, with every third block of it
+        // replaced by one function of the transform's basis: the last of
+        // the 63, or the highest that varies down and not across. Such a
+        // block has one coefficient, a long way from its first. The wave
+        // is cos((2x + 1) 7π / 16) at the eight samples, in 64ths.
+        let wave: [Int] = [12, -36, 53, -63, 63, -53, 36, -12]
+        let side: Int = 96
+        let scene: [UInt8] = Self.scene(width: side, height: side, seed: 0x10E6)
+        var pixels: [UInt8] = .init(repeating: 128, count: side * side)
+        for y: Int in 0 ..< side {
+            for x: Int in 0 ..< side {
+                let block: Int = x / 8 + y / 8 * 12
+                let depth: Int = 20 + 7 * (block % 13)
+                let value: Int
+                switch block % 6 {
+                case 1:     value = 128 + depth * wave[x % 8] * wave[y % 8] / 4096
+                case 4:     value = 128 + depth * wave[y % 8] / 64
+                default:    value = .init(scene[3 * (y * side + x) + 1])
+                }
+                pixels[y * side + x] = .init(value)
+            }
+        }
+        let image: JPEG.Image = .init(width: side, height: side, format: .gray, pixels: pixels)
+        for quality: Int in [50, 90, 100] {
+            let options: JPEG.EncodeOptions = .init(quality: quality, optimizeHuffman: true)
+            let expected: [UInt8] = try Self.encoded(image, options, bands: false)
+            let actual: [UInt8] = try Self.encoded(image, options, bands: true)
+            #expect(actual == expected)
+        }
     }
 
     /// The band encoder writes into an array sized by a guess and starts
@@ -1191,6 +1236,8 @@ extension AccelerateTests {
         #expect(try attempt(image, .init(subsampling: .gray)).0)
         #expect(try attempt(image, .init(progressive: true)).0)
         #expect(try attempt(image, .init(progressive: true, optimizeHuffman: true)).0)
+        #expect(try attempt(image, .init(optimizeHuffman: true)).0)
+        #expect(try attempt(image, .init(subsampling: .gray, optimizeHuffman: true)).0)
 
         #expect(try attempt(image, .init(subsampling: .s422, progressive: true)).0)
         #expect(try attempt(image, .init(subsampling: .gray, progressive: true)).0)
@@ -1202,7 +1249,7 @@ extension AccelerateTests {
             // kernel that divides by them has no form for.
             .init(quality: 5, progressive: true),
             .init(arithmetic: true),
-            .init(optimizeHuffman: true),
+            .init(arithmetic: true, optimizeHuffman: true),
         ]
         for options: JPEG.EncodeOptions in declined {
             let (wrote, count): (Bool, Int) = try attempt(image, options)
