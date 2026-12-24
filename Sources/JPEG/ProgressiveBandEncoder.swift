@@ -755,3 +755,150 @@ extension JPEG.BandEncoder {
         return true
     }
 }
+
+extension JPEG.BandEncoder {
+    /// Codes one AC scan of a progressive file from the levels of the plane
+    /// it is a scan of, and builds the table it is coded with.
+    ///
+    /// For `Spectral.compress(progressive:…)`, which is what writes a
+    /// progressive file `encode(progressive:…)` does not: one of
+    /// twelve-bit samples, or made from coefficients and not from pixels.
+    /// A scan is gathered once, as it is there, into the symbols it comes
+    /// to and how often each occurs, the table is built from the counts,
+    /// and the symbols are written with it. The scan loop of `Spectral`
+    /// walks the blocks twice for the same bytes, once to count and once
+    /// to write, and asks of each of a block's coefficients whether it is
+    /// zero each time.
+    ///
+    /// The levels of a plane are in the order of a block's rows, and the
+    /// gathering reads a block in the order of the scan, so the band of
+    /// each block is first put in that order, with which of it is not zero.
+    ///
+    /// - Parameters:
+    ///   - levels: The plane's coefficients, block after block.
+    ///   - units: How many blocks the scan codes, across and down.
+    ///   - pitch: How many blocks the plane holds across.
+    /// - Returns: What `Spectral.tables(for:restartInterval:)` and
+    ///   `Spectral.encode(scan:encoders:restartInterval:)` return for the
+    ///   scan, or nil for a scan that is left to them, as one with a
+    ///   coefficient that cannot be coded is, for them to say so.
+    static func coded(
+        ac levels: UnsafeBufferPointer<Int16>,
+        refining: Bool,
+        band: Range<Int>,
+        approximation: Int,
+        component: JPEG.ScanComponent,
+        units: (x: Int, y: Int),
+        pitch: Int,
+        restartInterval: Int
+    ) throws(JPEG.Failure) -> (tables: JPEG.Tables, ecs: [UInt8])? {
+        let count: Int = levels.count / 64
+        guard
+        approximation <= 13,
+        band.lowerBound >= 1, band.upperBound <= 64, !band.isEmpty,
+        units.x > 0, units.y > 0, units.x <= pitch,
+        (units.y - 1) * pitch + units.x <= count,
+        let levels: UnsafePointer<Int16> = levels.baseAddress
+        else {
+            return nil
+        }
+
+        let frequencies: UnsafeMutablePointer<Int> = .allocate(capacity: 512)
+        frequencies.initialize(repeating: 0, count: 512)
+        var scan: Gathering = .init(
+            tokens: .init(capacity: 1 << 16), held: .init(capacity: 1 << 10),
+            eobrun: 0, pending: 0, pendingCount: 0,
+            frequencies: frequencies, loose: 0, restarts: 0
+        )
+        defer {
+            frequencies.deallocate()
+            scan.tokens.deallocate()
+            scan.held.deallocate()
+        }
+
+        let total: Int = units.x * units.y
+        let whole: Bool = JPEG.zigzag.withUnsafeBufferPointer {
+            (zigzag: UnsafeBufferPointer<Int>) -> Bool in
+            withUnsafeTemporaryAllocation(of: Int16.self, capacity: 64) {
+                (ordered: UnsafeMutableBufferPointer<Int16>) -> Bool in
+                let zigzag: UnsafePointer<Int> = zigzag.baseAddress!
+                let ordered: UnsafeMutablePointer<Int16> = ordered.baseAddress!
+                ordered.initialize(repeating: 0, count: 64)
+                var phase: Int = 0
+
+                for index: Int in 0 ..< total {
+                    let block: UnsafePointer<Int16> =
+                        levels + 64 * ((index / units.x) * pitch + index % units.x)
+                    var mask: UInt64 = 0
+                    for k: Int in band {
+                        let level: Int16 = block[zigzag[k]]
+                        ordered[k] = level
+                        mask |= (level != 0 ? 1 : 0) &<< UInt64(k)
+                    }
+
+                    if refining {
+                        Self.gather(
+                            acRefining: ordered, mask: mask, band: band,
+                            approximation: approximation, table: 0, into: &scan
+                        )
+                    } else {
+                        guard Self.gather(
+                            acFirst: ordered, mask: mask, band: band,
+                            approximation: approximation, table: 0, into: &scan
+                        ) else {
+                            return false
+                        }
+                    }
+
+                    if restartInterval > 0, (index + 1) % restartInterval == 0, index + 1 < total {
+                        scan.restart(phase, table: 0)
+                        phase = (phase + 1) & 7
+                    }
+                }
+                scan.flush(table: 0)
+                return true
+            }
+        }
+        guard whole else {
+            return nil
+        }
+
+        // The tables `Spectral.tables(for:restartInterval:)` builds: one of
+        // each class for the component, the DC one from no counts at all.
+        var tables: JPEG.Tables = .init()
+        let table: JPEG.Table.Huffman = try .optimal(
+            frequencies: .init(UnsafeBufferPointer(start: frequencies, count: 256)),
+            target: component.ac, class: .ac
+        )
+        tables.push(
+            try .optimal(
+                frequencies: .init(repeating: 0, count: 256), target: component.dc, class: .dc
+            )
+        )
+        tables.push(table)
+
+        var entries: [UInt32] = .init(repeating: 0, count: 512)
+        table.encoder().withUnsafeEntries {
+            for symbol: Int in 0 ..< 256 {
+                entries[symbol] = $0[symbol]
+            }
+        }
+        for symbol: Int in 0 ..< 256 where frequencies[symbol] > 0 {
+            guard entries[symbol] >> 16 > 0 else {
+                return nil
+            }
+        }
+
+        let gathered: Gathering = scan
+        let ecs: [UInt8] = entries.withUnsafeBufferPointer { entries in
+            let room: Int = Self.room(for: gathered, entries: entries.baseAddress!)
+            return .init(unsafeUninitializedCapacity: room) { buffer, initialized in
+                let end: UnsafeMutablePointer<UInt8> = Self.write(
+                    gathered, entries: entries.baseAddress!, to: buffer.baseAddress!
+                )
+                initialized = end - buffer.baseAddress!
+            }
+        }
+        return (tables, ecs)
+    }
+}
