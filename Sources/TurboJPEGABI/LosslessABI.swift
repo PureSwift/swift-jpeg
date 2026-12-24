@@ -42,7 +42,9 @@ extension Instance {
         let bytes: [UInt8] = .init(UnsafeBufferPointer(start: jpegBuf, count: jpegSize))
         self.decodedProfile = try? ICCProfile.profile(in: bytes)
 
-        let image: JPEG.Data.Lossless<JPEG.Common> = try .decompress(bytes)
+        // Straight to pixels: the planes between are no use here.
+        let image: JPEG.Data.Rectangular<JPEG.Common> =
+            try JPEG.Data.Lossless<JPEG.Common>.pixels(bytes)
 
         self.parameters[TJPARAM_JPEGWIDTH.id] = .init(image.layout.width)
         self.parameters[TJPARAM_JPEGHEIGHT.id] = .init(image.layout.height)
@@ -61,7 +63,7 @@ extension Instance {
         guard self.scalingFactor == (numerator: 1, denominator: 1) else {
             throw Failure.message("cannot scale a lossless image")
         }
-        return try self.cropped(image.rectangular())
+        return try self.cropped(image)
     }
 
     /// Encodes samples as a lossless JPEG.
