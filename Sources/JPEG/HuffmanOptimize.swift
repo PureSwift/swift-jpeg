@@ -139,15 +139,32 @@ extension JPEG.Table.Huffman.Encoder {
     /// thread counters back out; encoding twice — once to count, once to write
     /// — is what optimal tables cost, and the first pass differs from the
     /// second only in using one of these.
+    ///
+    /// The counts are kept in memory this allocates and frees, reached by a
+    /// pointer that never changes. Kept in an array that was a property, each
+    /// one counted cost a check that nothing else was at the property, a
+    /// check that the array was not shared and a check of the index: an
+    /// encode that needs built tables, as every twelve-bit one does, spent
+    /// more on those than on finding the symbols.
     public final class Counter {
-        public private(set) var frequencies: [Int]
+        private let counts: UnsafeMutablePointer<Int>
 
-        public init() {
-            self.frequencies = .init(repeating: 0, count: 256)
+        public var frequencies: [Int] {
+            .init(UnsafeBufferPointer(start: self.counts, count: 256))
         }
 
+        public init() {
+            self.counts = .allocate(capacity: 256)
+            self.counts.initialize(repeating: 0, count: 256)
+        }
+
+        deinit {
+            self.counts.deallocate()
+        }
+
+        @inline(__always)
         func record(_ symbol: UInt8) {
-            self.frequencies[.init(symbol)] += 1
+            self.counts[.init(symbol)] &+= 1
         }
     }
 }
