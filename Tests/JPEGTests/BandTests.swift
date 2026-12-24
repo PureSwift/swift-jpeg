@@ -1053,7 +1053,7 @@ extension AccelerateTests {
 
     @Test(
         "bands encode to the tiers' bytes",
-        arguments: [false, true], [JPEG.Subsampling.s444, .s420]
+        arguments: [false, true], [JPEG.Subsampling.s444, .s422, .s420, .gray]
     )
     func bandsEncode(_ accelerated: Bool, _ subsampling: JPEG.Subsampling) throws {
         if accelerated {
@@ -1073,10 +1073,11 @@ extension AccelerateTests {
         for (index, (width, height)): (Int, (Int, Int)) in sizes.enumerated() {
             for (quality, restartInterval): (Int, Int) in [(85, 0), (30, 3), (95, 1), (100, 8)] {
                 // The layouts in rotation, and now and then rows wider than
-                // their pixels.
+                // their pixels. Gray pixels make a gray file whatever
+                // sampling is asked for.
                 let format: JPEG.PixelFormat = [
-                    .rgb, .bgra, .argb, .bgr, .init(size: 4, red: 2, green: 1, blue: 0),
-                ][(index + quality) % 5]
+                    .rgb, .bgra, .argb, .bgr, .init(size: 4, red: 2, green: 1, blue: 0), .gray,
+                ][(index + quality / 5) % 6]
                 let image: JPEG.Image = Self.image(
                     width: width, height: height, format: format,
                     padding: (index + restartInterval) % 3 == 0 ? 7 : 0
@@ -1136,7 +1137,7 @@ extension AccelerateTests {
             let image: JPEG.Image = .init(
                 width: width, height: height, format: .rgb, pixels: pixels
             )
-            for subsampling: JPEG.Subsampling in [.s444, .s420] {
+            for subsampling: JPEG.Subsampling in [.s444, .s422, .s420, .gray] {
                 let options: JPEG.EncodeOptions = .init(
                     quality: 100, subsampling: subsampling, restartInterval: restartInterval
                 )
@@ -1186,13 +1187,14 @@ extension AccelerateTests {
 
         #expect(try attempt(image, .init()).0)
         #expect(try attempt(image, .init(subsampling: .s444)).0)
+        #expect(try attempt(image, .init(subsampling: .s422)).0)
+        #expect(try attempt(image, .init(subsampling: .gray)).0)
         #expect(try attempt(image, .init(progressive: true)).0)
         #expect(try attempt(image, .init(progressive: true, optimizeHuffman: true)).0)
 
         let declined: [JPEG.EncodeOptions] = [
-            .init(subsampling: .s422),
-            .init(subsampling: .gray),
             .init(subsampling: .s422, progressive: true),
+            .init(subsampling: .gray, progressive: true),
             .init(progressive: true, arithmetic: true),
             // A progressive file is not held to factors of eight bits, and
             // at this quality its tables have larger ones, which the
@@ -1208,7 +1210,8 @@ extension AccelerateTests {
         let gray: JPEG.Image = .init(
             width: 8, height: 8, format: .gray, pixels: .init(repeating: 7, count: 64)
         )
-        #expect(try attempt(gray, .init()) == (false, 0))
+        #expect(try attempt(gray, .init()).0)
+        #expect(try attempt(gray, .init(progressive: true)) == (false, 0))
 
         JPEG.BandEncoder.isEnabled = false
         defer { JPEG.BandEncoder.isEnabled = true }
