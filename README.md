@@ -297,7 +297,7 @@ one sample a pixel and asked for one back:
 | x86_64, AVX2, baseline | 1.10 | 0.94 | 1.22 | 1.31 |
 | x86_64, AVX2, progressive | 1.28 | 1.66 | 1.29 | 1.73 |
 | aarch64, NEON, baseline | 0.96 | 0.89 | 1.08 | 1.15 |
-| aarch64, NEON, progressive | 1.12 | 1.71 | 1.12 | 1.88 |
+| aarch64, NEON, progressive | 1.12 | 1.71 | 1.21 | 1.88 |
 
 Before these had band paths the baseline row read, on a desktop machine, 0.35,
 0.22, 1.12 and 0.41.
