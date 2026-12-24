@@ -234,6 +234,47 @@ extension JPEG.Table.Quantization {
 }
 
 extension JPEG.Table.Quantization {
+    /// The table as 192 sixteen-bit values a kernel divides eight-bit
+    /// images by — 64 multipliers, 64 scales and 64 addends — or nil if a
+    /// factor is zero or more than 255.
+    ///
+    /// The form a kernel wants when everything fits sixteen bits, which
+    /// the coefficients of eight-bit samples and the factors of an
+    /// eight-bit table do: it then divides sixteen coefficients to a
+    /// register, with two multiplications that each keep a high half.
+    ///
+    /// For a factor `f` let `s` be one more than the bits `f - 1` takes,
+    /// so that `f` is above `2^(s - 2)` and no more than `2^(s - 1)`. The
+    /// multiplier is `2^(13 + s) / f` rounded up, which that range puts
+    /// from `2^14` up to but not reaching `2^15`; the scale is
+    /// `2^(15 - s)`; and the addend is `f / 2`, the rounding. With `n` a
+    /// magnitude plus the addend,
+    ///
+    ///     ((n * multiplier >> 13) * scale) >> 15  ==  n / f
+    ///
+    /// for every `n` below `2^14`. The two shifts together drop `13 + s`
+    /// bits, and the multiplier exceeds `2^(13 + s) / f` by less than one,
+    /// so the product exceeds `n / f` by less than `n / 2^(13 + s)`, which
+    /// is under `1 / f` when `n` is under `2^14` — too little to reach the
+    /// next whole number, since a quotient short of one is short by at
+    /// least `1 / f`. A coefficient of eight-bit samples is no more than
+    /// 1024 or so, far inside that. `Reciprocal` quantizes to the same
+    /// quotient by another route, and the tests hold the two together.
+    var scaled: [UInt16]? {
+        var table: [UInt16] = .init(repeating: 0, count: 192)
+        for z: Int in 0 ..< 64 {
+            let factor: Int = .init(self.factors[z])
+            guard 1 ... 255 ~= factor else {
+                return nil
+            }
+            let bits: Int = 1 + (Int.bitWidth - (factor - 1).leadingZeroBitCount)
+            table[z] = .init((1 << (13 + bits) + factor - 1) / factor)
+            table[64 + z] = 1 << (15 - bits)
+            table[128 + z] = .init(factor / 2)
+        }
+        return table
+    }
+
     /// A quantization table in the form the encoder's inner loop wants.
     ///
     /// Derived once per plane by ``reciprocal(precision:)``, which is also where
@@ -289,36 +330,6 @@ extension JPEG.Table.Quantization {
                 }
             }
             return (multipliers, addends)
-        }
-
-        /// The narrowed table as 192 sixteen-bit values — each multiplier's
-        /// high half, then each one's low half, then the addends — or nil
-        /// if it does not narrow or an addend is too large.
-        ///
-        /// The form a kernel wants when its coefficients fit sixteen bits,
-        /// which those of eight-bit samples do: it can then keep sixteen to
-        /// a register, and take the product a half at a time. With `n` the
-        /// magnitude plus the addend, under `2^16`, and the multiplier
-        /// `h * 2^16 + l`,
-        ///
-        ///     (n * multiplier) >> 32  ==  (n * h + ((n * l) >> 16)) >> 16
-        ///
-        /// exactly, because the low sixteen bits of `n * l` are below
-        /// anything the outer shift keeps.
-        var halved: [UInt16]? {
-            guard let narrowed: (multipliers: [UInt32], addends: [UInt32]) = self.narrowed else {
-                return nil
-            }
-            var halves: [UInt16] = .init(repeating: 0, count: 192)
-            for z: Int in 0 ..< 64 {
-                guard narrowed.addends[z] < 0x8000 else {
-                    return nil
-                }
-                halves[z] = .init(narrowed.multipliers[z] >> 16)
-                halves[64 + z] = .init(truncatingIfNeeded: narrowed.multipliers[z])
-                halves[128 + z] = .init(narrowed.addends[z])
-            }
-            return halves
         }
 
         /// Runs `body` on the 64 entries, without a bounds check per access.
