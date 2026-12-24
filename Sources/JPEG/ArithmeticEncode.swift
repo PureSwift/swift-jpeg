@@ -125,13 +125,6 @@ extension JPEG.Data.Spectral {
             (first, end, shift) = (band.lowerBound, band.upperBound - 1, approximation)
         }
 
-        /// The magnitude of a coefficient as this scan sees it, which is
-        /// what is left of it without its low bits, and its sign.
-        func level(_ k: Int) -> (magnitude: Int, negative: Bool) {
-            let value: Int = .init(self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]])
-            return (Int(value.magnitude) >> shift, value < 0)
-        }
-
         if first == 0 {
         // -- the DC difference -----------------------------------------------
         var dc: [JPEG.Arithmetic.Context] = statistics.dc[component.dc] ?? .init(
@@ -212,6 +205,17 @@ extension JPEG.Data.Spectral {
 
         // The last nonzero coefficient, so the end-of-block decision is posed
         // exactly once rather than at every position.
+        // The block is reached once and read where it lies. What this scan
+        // sees of a coefficient is its magnitude without its low bits, and
+        // its sign.
+        self.planes[plane].withBlock(x: block.x, y: block.y) {
+            (natural: UnsafeBufferPointer<Int16>) in
+        @inline(__always)
+        func level(_ k: Int) -> (magnitude: Int, negative: Bool) {
+            let value: Int = .init(natural[JPEG.zigzag[k]])
+            return (Int(value.magnitude) >> shift, value < 0)
+        }
+
         let start: Int = Swift.max(first, 1)
         var last: Int = end
         while last >= start, level(last).magnitude == 0 {
@@ -274,6 +278,7 @@ extension JPEG.Data.Spectral {
         if k <= end {
             coder.encode(&ac[3 * (k - 1)], 1)
         }
+        }
     }
 
     /// Encodes one more bit of each coefficient of a band, T.81 G.1.3.3:
@@ -294,9 +299,12 @@ extension JPEG.Data.Spectral {
             statistics.ac[component.ac] = ac
         }
 
+        self.planes[plane].withBlock(x: block.x, y: block.y) {
+            (natural: UnsafeBufferPointer<Int16>) in
         /// The magnitude of a coefficient down to the bit this scan sends.
+        @inline(__always)
         func level(_ k: Int) -> (magnitude: Int, negative: Bool) {
-            let value: Int = .init(self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]])
+            let value: Int = .init(natural[JPEG.zigzag[k]])
             return (Int(value.magnitude) >> approximation, value < 0)
         }
 
@@ -338,6 +346,7 @@ extension JPEG.Data.Spectral {
 
         if k <= band.upperBound - 1 {
             coder.encode(&ac[3 * (k - 1)], 1)
+        }
         }
     }
 }
