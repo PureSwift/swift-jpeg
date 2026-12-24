@@ -535,13 +535,14 @@ extension JPEG.Kernel {
     /// Forward-transforms a block of eight-bit samples and quantizes it.
     ///
     /// The eight-bit form of ``ForwardTransformQuantize``: eight rows of
-    /// eight bytes, `stride` apart, and the multipliers and addends of a
-    /// narrowed reciprocal table.
+    /// eight bytes, `stride` apart, and a reciprocal table in halves — 64
+    /// high halves of the multipliers, their 64 low halves, and the 64
+    /// addends. The coefficients of eight-bit samples fit sixteen bits,
+    /// which is what lets a kernel quantize sixteen to a register.
     public typealias ForwardTransformQuantizeBytes = @convention(c) (
         _ samples: UnsafePointer<UInt8>,
         _ stride: Int,
-        _ multipliers: UnsafePointer<UInt32>,
-        _ addends: UnsafePointer<UInt32>,
+        _ reciprocals: UnsafePointer<UInt16>,
         _ levels: UnsafeMutablePointer<Int16>
     ) -> Void
 
@@ -580,7 +581,7 @@ extension JPEG.Kernel {
     }
 
     private static let portableForwardQuantizeBytes: ForwardTransformQuantizeBytes = {
-        samples, stride, multipliers, addends, levels in
+        samples, stride, reciprocals, levels in
         withUnsafeTemporaryAllocation(of: UInt16.self, capacity: 64) { wide in
             withUnsafeTemporaryAllocation(of: Int32.self, capacity: 64) { coefficients in
                 for y: Int in 0 ..< 8 {
@@ -594,8 +595,11 @@ extension JPEG.Kernel {
                 // with the shift its narrowed table implies.
                 for z: Int in 0 ..< 64 {
                     let coefficient: Int32 = coefficients[z]
-                    let numerator: UInt64 = .init(coefficient.magnitude) &+ .init(addends[z])
-                    let magnitude: UInt64 = (numerator &* .init(multipliers[z])) &>> 32
+                    let multiplier: UInt64 =
+                        .init(reciprocals[z]) &<< 16 | .init(reciprocals[64 + z])
+                    let numerator: UInt64 =
+                        .init(coefficient.magnitude) &+ .init(reciprocals[128 + z])
+                    let magnitude: UInt64 = (numerator &* multiplier) &>> 32
                     levels[z] = .init(
                         truncatingIfNeeded: coefficient < 0 ? -Int64(magnitude) : .init(magnitude)
                     )
