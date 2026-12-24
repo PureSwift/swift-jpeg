@@ -1,4 +1,4 @@
-extension JPEG.Data.Spectral {
+extension JPEG.Layout {
     /// The sequence of scans a progressive image is written as.
     ///
     /// This is libjpeg's default script, and matching it matters more than the
@@ -20,7 +20,7 @@ extension JPEG.Data.Spectral {
     /// The bottom bit of luminance comes last because it is the largest scan
     /// and the least visible; anything else finishes sooner.
     func progression() -> [JPEG.Header.Scan] {
-        let keys: [JPEG.Component.Key] = self.layout.keys
+        let keys: [JPEG.Component.Key] = self.keys
 
         /// One interleaved scan covering the DC coefficient of every component.
         func dc(from high: Int, to low: Int) -> JPEG.Header.Scan {
@@ -85,6 +85,11 @@ extension JPEG.Data.Spectral {
 }
 
 extension JPEG.Data.Spectral {
+    /// The scans this image is written as: ``JPEG/Layout/progression()``.
+    func progression() -> [JPEG.Header.Scan] {
+        self.layout.progression()
+    }
+
     /// Builds tables for one scan from that scan's own symbol statistics.
     ///
     /// Progressive scans are not alike: a DC first pass, a five-coefficient AC
