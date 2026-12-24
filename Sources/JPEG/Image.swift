@@ -836,7 +836,21 @@ extension JPEG {
         if !gray {
             let encoded: Bool = try image.pixels.withUnsafeBufferPointer {
                 (pixels) throws(JPEG.Failure) -> Bool in
-                try Self.encode(
+                // The common case, a row of MCUs at a time: see
+                // `BandEncoder`.
+                if try JPEG.BandEncoder.encode(
+                    pixels: pixels.baseAddress!,
+                    width: image.width,
+                    height: image.height,
+                    stride: image.stride,
+                    format: image.format,
+                    metadata: image.metadata,
+                    options: options,
+                    stream: &stream
+                ) {
+                    return true
+                }
+                return try Self.encode(
                     planesOf: pixels.baseAddress!,
                     width: image.width,
                     height: image.height,
@@ -897,6 +911,18 @@ extension JPEG {
         precondition(pixels.count >= stride * (height - 1) + width * format.size)
 
         let gray: Bool = format.isGray || options.subsampling == .gray
+        if !gray, try JPEG.BandEncoder.encode(
+            pixels: pixels.baseAddress!.assumingMemoryBound(to: UInt8.self),
+            width: width,
+            height: height,
+            stride: stride,
+            format: format,
+            metadata: [],
+            options: options,
+            stream: &stream
+        ) {
+            return
+        }
         if !gray, try Self.encode(
             planesOf: pixels.baseAddress!.assumingMemoryBound(to: UInt8.self),
             width: width,
