@@ -263,20 +263,30 @@ extension JPEG.Table.Quantization {
         ///
         /// The form a vector kernel wants: eight multipliers to a register,
         /// where the paired 64-bit entries above are laid out for a scalar
-        /// loop. Only a factor of 1 fails to narrow — its multiplier is
-        /// `2^32 + 1` — and a table with one in it quantizes through the
-        /// entries instead.
+        /// loop.
+        ///
+        /// Only a factor of 1 has a multiplier too wide — `2^32 + 1` — and
+        /// it is given another pair that divides by one as exactly. With a
+        /// multiplier of `2^32 - 1` and an addend of 1 the kernel computes
+        /// `(c + 1) * (2^32 - 1) >> 32`, which is `c + 1` less a fraction
+        /// between zero and one, floored: `c`. A factor of 1 is not rare.
+        /// The standard luminance table has one from quality 95 up, and
+        /// without this every such image went the slow way round.
         var narrowed: (multipliers: [UInt32], addends: [UInt32])? {
             var multipliers: [UInt32] = []
             var addends: [UInt32] = []
             multipliers.reserveCapacity(64)
             addends.reserveCapacity(64)
             for entry: Entry in self.entries {
-                guard let multiplier: UInt32 = .init(exactly: entry.multiplier) else {
+                if let multiplier: UInt32 = .init(exactly: entry.multiplier) {
+                    multipliers.append(multiplier)
+                    addends.append(entry.addend)
+                } else if entry.multiplier == 1 << 32 + 1, entry.addend == 0 {
+                    multipliers.append(.max)
+                    addends.append(1)
+                } else {
                     return nil
                 }
-                multipliers.append(multiplier)
-                addends.append(entry.addend)
             }
             return (multipliers, addends)
         }
