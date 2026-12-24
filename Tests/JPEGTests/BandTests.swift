@@ -552,4 +552,322 @@ extension AccelerateTests {
         defer { JPEG.BandDecoder.isEnabled = true }
         #expect(JPEG.BandDecoder(whole) == nil)
     }
+
+    // MARK: encoding
+
+    /// The three byte kernels of the encoder as the portable engine defines
+    /// them and as the accelerated library installs them.
+    private static func encodeKernels() -> (
+        portable: (
+            JPEG.Kernel.ForwardColorTransformBytes,
+            JPEG.Kernel.BoxPairsBytes,
+            JPEG.Kernel.ForwardTransformQuantizeBytes
+        ),
+        installed: (
+            JPEG.Kernel.ForwardColorTransformBytes,
+            JPEG.Kernel.BoxPairsBytes,
+            JPEG.Kernel.ForwardTransformQuantizeBytes
+        )
+    ) {
+        JPEG.Kernel.reset()
+        let portable = (
+            JPEG.Kernel.forwardColorTransformBytes,
+            JPEG.Kernel.boxPairsBytes,
+            JPEG.Kernel.forwardTransformQuantizeBytes
+        )
+        JPEG.Accelerate.install()
+        defer { JPEG.Kernel.reset() }
+        return (
+            portable,
+            (
+                JPEG.Kernel.forwardColorTransformBytes,
+                JPEG.Kernel.boxPairsBytes,
+                JPEG.Kernel.forwardTransformQuantizeBytes
+            )
+        )
+    }
+
+    /// Every colour, in the plain layout; then every layout, at every
+    /// length around the kernel's stride, with guard bytes.
+    @Test("byte forward color transform matches for every color")
+    func forwardColorBytes() {
+        let (portable, installed) = Self.encodeKernels()
+        var mismatches: Int = 0
+
+        var pixels: [UInt8] = .init(repeating: 0, count: 3 * 65536)
+        for i: Int in 0 ..< 65536 {
+            pixels[3 * i + 1] = .init(i >> 8)
+            pixels[3 * i + 2] = .init(i & 0xFF)
+        }
+        // Three runs of 65536 end to end in one buffer.
+        func planes(_ kernel: JPEG.Kernel.ForwardColorTransformBytes) -> [UInt8] {
+            var out: [UInt8] = .init(repeating: 0, count: 3 * 65536)
+            out.withUnsafeMutableBufferPointer {
+                kernel(
+                    pixels, 3, 0, 1, 2, 65536,
+                    $0.baseAddress!, $0.baseAddress! + 65536, $0.baseAddress! + 2 * 65536
+                )
+            }
+            return out
+        }
+        for red: Int in 0 ..< 256 {
+            for i: Int in 0 ..< 65536 {
+                pixels[3 * i] = .init(red)
+            }
+            if planes(installed.0) != planes(portable.0) {
+                mismatches += 1
+            }
+        }
+        #expect(mismatches == 0, "\(mismatches) of 256 red levels")
+
+        var noise: Noise = .init(seed: 0xF0C0)
+        var layouts: Int = 0
+        let formats: [JPEG.PixelFormat] = [
+            .rgb, .bgr, .rgba, .bgra, .argb, .abgr,
+            .init(size: 5, red: 4, green: 0, blue: 2),
+        ]
+        for format: JPEG.PixelFormat in formats {
+            for count: Int in 0 ... 50 {
+                let pixels: [UInt8] = (0 ..< count * format.size + 1).map { _ in
+                    .init(truncatingIfNeeded: noise.next() >> 24)
+                }
+                func planes(_ kernel: JPEG.Kernel.ForwardColorTransformBytes) -> [UInt8] {
+                    // Three runs in one buffer, a guard byte round each.
+                    var out: [UInt8] = .init(repeating: 0xA5, count: 3 * (count + 2))
+                    out.withUnsafeMutableBufferPointer {
+                        kernel(
+                            pixels, .init(format.size),
+                            .init(format.red), .init(format.green), .init(format.blue),
+                            count,
+                            $0.baseAddress! + 1,
+                            $0.baseAddress! + (count + 2) + 1,
+                            $0.baseAddress! + 2 * (count + 2) + 1
+                        )
+                    }
+                    return out
+                }
+                if planes(installed.0) != planes(portable.0) {
+                    layouts += 1
+                }
+            }
+        }
+        #expect(layouts == 0)
+    }
+
+    @Test("byte box filter matches")
+    func boxBytes() {
+        let (portable, installed) = Self.encodeKernels()
+        var noise: Noise = .init(seed: 0xB0C5)
+        var mismatches: Int = 0
+        for count: Int in 0 ... 70 {
+            for _: Int in 0 ..< 6 {
+                let above: [UInt8] = (0 ... 2 * count).map { _ in
+                    .init(truncatingIfNeeded: noise.next() >> 24)
+                }
+                let below: [UInt8] = (0 ... 2 * count).map { _ in
+                    .init(truncatingIfNeeded: noise.next() >> 24)
+                }
+                var expected: [UInt8] = .init(repeating: 0xA5, count: count + 2)
+                var actual: [UInt8] = expected
+                expected.withUnsafeMutableBufferPointer {
+                    portable.1(above, below, count, $0.baseAddress! + 1)
+                }
+                actual.withUnsafeMutableBufferPointer {
+                    installed.1(above, below, count, $0.baseAddress! + 1)
+                }
+                if actual != expected {
+                    mismatches += 1
+                }
+            }
+        }
+        #expect(mismatches == 0)
+    }
+
+    /// Any block of bytes at all, under the tables of several qualities:
+    /// with eight-bit samples there is no input out of range, so the two
+    /// are held to equality throughout.
+    @Test("byte transform and quantize matches", arguments: [5, 50, 85, 97, 100])
+    func forwardQuantizeBytes(_ quality: Int) throws {
+        let (portable, installed) = Self.encodeKernels()
+        var noise: Noise = .init(seed: 0xFD07 ^ UInt64(quality))
+        var mismatches: Int = 0
+
+        for kind: JPEG.Table.Quantization.Standard in [.luminance, .chrominance] {
+            let table: JPEG.Table.Quantization =
+                .standard(kind, quality: quality, target: 0, baseline: true)
+            let reciprocal: (multipliers: [UInt32], addends: [UInt32]) =
+                try #require(table.reciprocal(precision: 8)?.narrowed)
+
+            for round: Int in 0 ..< 3000 {
+                for stride: Int in [8, 11, 40] {
+                    // Noise, flat blocks, steps and extremes.
+                    let samples: [UInt8] = (0 ..< stride * 8).map {
+                        switch round % 4 {
+                        case 0:     return .init(truncatingIfNeeded: noise.next() >> 24)
+                        case 1:     return .init(round & 0xFF)
+                        case 2:     return ($0 % stride) < 4 ? 0 : 255
+                        default:    return noise.next() >> 30 & 1 == 0 ? 0 : 255
+                        }
+                    }
+                    var expected: [Int16] = .init(repeating: 0x5A5A, count: 66)
+                    var actual: [Int16] = expected
+                    expected.withUnsafeMutableBufferPointer {
+                        portable.2(
+                            samples, stride, reciprocal.multipliers, reciprocal.addends,
+                            $0.baseAddress! + 1
+                        )
+                    }
+                    actual.withUnsafeMutableBufferPointer {
+                        installed.2(
+                            samples, stride, reciprocal.multipliers, reciprocal.addends,
+                            $0.baseAddress! + 1
+                        )
+                    }
+                    if actual != expected {
+                        mismatches += 1
+                    }
+                }
+            }
+        }
+        #expect(mismatches == 0)
+    }
+
+    /// Encodes with the band encoder allowed or not.
+    private static func encoded(
+        _ image: JPEG.Image,
+        _ options: JPEG.EncodeOptions,
+        bands: Bool
+    ) throws -> [UInt8] {
+        JPEG.BandEncoder.isEnabled = bands
+        defer { JPEG.BandEncoder.isEnabled = true }
+        return try JPEG.encode(image, options: options)
+    }
+
+    /// The scene in any pixel layout, with whatever the layout does not
+    /// name set to a value that must not leak into the file.
+    private static func image(
+        width: Int,
+        height: Int,
+        format: JPEG.PixelFormat,
+        padding: Int = 0
+    ) -> JPEG.Image {
+        let rgb: [UInt8] = Self.scene(
+            width: width, height: height, seed: .init(width * 1000 + height)
+        )
+        let stride: Int = width * format.size + padding
+        var pixels: [UInt8] = .init(repeating: 0x3C, count: stride * height)
+        for y: Int in 0 ..< height {
+            for x: Int in 0 ..< width {
+                let at: Int = y * stride + x * format.size
+                pixels[at + format.red] = rgb[3 * (y * width + x)]
+                pixels[at + format.green] = rgb[3 * (y * width + x) + 1]
+                pixels[at + format.blue] = rgb[3 * (y * width + x) + 2]
+            }
+        }
+        return .init(width: width, height: height, format: format, stride: stride, pixels: pixels)
+    }
+
+    @Test(
+        "bands encode to the tiers' bytes",
+        arguments: [false, true], [JPEG.Subsampling.s444, .s420]
+    )
+    func bandsEncode(_ accelerated: Bool, _ subsampling: JPEG.Subsampling) throws {
+        if accelerated {
+            JPEG.Accelerate.install()
+        }
+        defer { JPEG.Kernel.reset() }
+
+        let sizes: [(Int, Int)] = [
+            (1, 1), (1, 17), (17, 1), (2, 2), (3, 3), (7, 9), (8, 8), (9, 7), (15, 15),
+            (16, 16), (17, 17), (16, 33), (33, 16), (31, 32), (32, 31), (40, 24), (47, 49),
+            (64, 64), (65, 66), (129, 70),
+        ]
+        var taken: Int = 0
+        var cases: Int = 0
+        var mismatches: [String] = []
+
+        for (index, (width, height)): (Int, (Int, Int)) in sizes.enumerated() {
+            for (quality, restartInterval): (Int, Int) in [(85, 0), (30, 3), (95, 1), (100, 8)] {
+                // The layouts in rotation, and now and then rows wider than
+                // their pixels.
+                let format: JPEG.PixelFormat = [
+                    .rgb, .bgra, .argb, .bgr, .init(size: 4, red: 2, green: 1, blue: 0),
+                ][(index + quality) % 5]
+                let image: JPEG.Image = Self.image(
+                    width: width, height: height, format: format,
+                    padding: (index + restartInterval) % 3 == 0 ? 7 : 0
+                )
+                var options: JPEG.EncodeOptions = .init(
+                    quality: quality, subsampling: subsampling,
+                    restartInterval: restartInterval
+                )
+                if index % 4 == 0 {
+                    options.metadata = [.comment(data: [UInt8]("bands".utf8))]
+                }
+
+                let expected: [UInt8] = try Self.encoded(image, options, bands: false)
+                let actual: [UInt8] = try Self.encoded(image, options, bands: true)
+                cases += 1
+                if actual != expected {
+                    mismatches.append("\(width)x\(height) q\(quality) r\(restartInterval)")
+                }
+
+                // That it was the band encoder that wrote it.
+                var direct: [UInt8] = []
+                let wrote: Bool = try image.pixels.withUnsafeBufferPointer {
+                    try JPEG.BandEncoder.encode(
+                        pixels: $0.baseAddress!, width: width, height: height,
+                        stride: image.stride, format: format, metadata: [],
+                        options: options, stream: &direct
+                    )
+                }
+                if wrote, direct == expected {
+                    taken += 1
+                }
+            }
+        }
+        #expect(mismatches.isEmpty, "\(mismatches.prefix(8))")
+        #expect(taken == cases)
+    }
+
+    /// What the band encoder is not for it must leave alone: decline, and
+    /// write nothing.
+    @Test("bands decline what they do not encode")
+    func bandsDeclineToEncode() throws {
+        let image: JPEG.Image = Self.image(width: 40, height: 40, format: .rgb)
+        func attempt(_ image: JPEG.Image, _ options: JPEG.EncodeOptions) throws -> (Bool, Int) {
+            var stream: [UInt8] = []
+            let wrote: Bool = try image.pixels.withUnsafeBufferPointer {
+                try JPEG.BandEncoder.encode(
+                    pixels: $0.baseAddress!, width: image.width, height: image.height,
+                    stride: image.stride, format: image.format, metadata: [],
+                    options: options, stream: &stream
+                )
+            }
+            return (wrote, stream.count)
+        }
+
+        #expect(try attempt(image, .init()).0)
+        #expect(try attempt(image, .init(subsampling: .s444)).0)
+
+        let declined: [JPEG.EncodeOptions] = [
+            .init(subsampling: .s422),
+            .init(subsampling: .gray),
+            .init(progressive: true),
+            .init(arithmetic: true),
+            .init(optimizeHuffman: true),
+        ]
+        for options: JPEG.EncodeOptions in declined {
+            let (wrote, count): (Bool, Int) = try attempt(image, options)
+            #expect(!wrote && count == 0)
+        }
+        let gray: JPEG.Image = .init(
+            width: 8, height: 8, format: .gray, pixels: .init(repeating: 7, count: 64)
+        )
+        #expect(try attempt(gray, .init()) == (false, 0))
+
+        JPEG.BandEncoder.isEnabled = false
+        defer { JPEG.BandEncoder.isEnabled = true }
+        #expect(try attempt(image, .init()) == (false, 0))
+    }
 }
