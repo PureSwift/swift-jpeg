@@ -162,7 +162,7 @@ extension JPEG.Data.Spectral {
     ///     above them, which is how the table holds a short code; or -1 if
     ///     no code matches.
     @inline(__always)
-    private static func symbol(_ table: UnsafePointer<Int32>, _ bits: UInt64) -> Int {
+    static func symbol(_ table: UnsafePointer<Int32>, _ bits: UInt64) -> Int {
         let entry: Int = .init(table[.init(truncatingIfNeeded: bits &>> 56)])
         if entry & 0xFF != 0 {
             return entry
@@ -204,7 +204,7 @@ extension JPEG.Data.Spectral {
     /// guessed wrong about half the time. The leading bit is turned into a
     /// mask instead.
     @inline(__always)
-    private static func amplitude(_ bits: UInt64, at offset: Int, category: Int) -> Int {
+    static func amplitude(_ bits: UInt64, at offset: Int, category: Int) -> Int {
         let raw: Int = .init(
             truncatingIfNeeded: (bits &<< UInt64(offset)) &>> UInt64(64 &- category)
         )
