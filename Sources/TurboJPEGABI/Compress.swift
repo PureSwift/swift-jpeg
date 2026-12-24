@@ -141,6 +141,7 @@ public func tj3Compress8(
                     progressive: instance.parameter(TJPARAM_PROGRESSIVE) != 0,
                     arithmetic: instance.parameter(TJPARAM_ARITHMETIC) != 0,
                     restartInterval: rows > 0 ? .init(rows) * across : .init(blocks),
+                    optimizeHuffman: instance.parameter(TJPARAM_OPTIMIZE) != 0,
                     metadata: instance.compressionMetadata
                 ),
                 stream: &encoded
@@ -248,6 +249,7 @@ public func tj3Compress8(
             restartInterval: restartInterval,
             progressive: instance.parameter(TJPARAM_PROGRESSIVE) != 0,
             arithmetic: instance.parameter(TJPARAM_ARITHMETIC) != 0,
+            optimize: instance.parameter(TJPARAM_OPTIMIZE) != 0,
             metadata: instance.compressionMetadata
         )
         }
