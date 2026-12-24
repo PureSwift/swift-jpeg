@@ -392,6 +392,22 @@ extension JPEG.Data.Spectral {
             }
         }
 
+        // The short form of each AC table, which gives a coefficient whole
+        // for the codes that with their bits are ten bits or fewer: most of
+        // what a block holds.
+        let shortCount: Int = Self.shortCount
+        var shorts: [Int32] = .init(repeating: 0, count: shortCount * components.count)
+        tables.withUnsafeBufferPointer { tables in
+            shorts.withUnsafeMutableBufferPointer { shorts in
+                for index: Int in components.indices {
+                    Self.shorten(
+                        ac: tables.baseAddress! + 2 * flat * index + flat,
+                        into: shorts.baseAddress! + shortCount * index
+                    )
+                }
+            }
+        }
+
         // What the loop below needs of each component, as plain integers
         // behind a pointer: its plane, and how many blocks of it an MCU
         // holds across and down. The components themselves carry tables,
@@ -411,6 +427,7 @@ extension JPEG.Data.Spectral {
         var decoded: Int = 0
         try ecs.withUnsafeBufferPointer { (data) throws(JPEG.Failure) in
         try tables.withUnsafeBufferPointer { (tables) throws(JPEG.Failure) in
+        try shorts.withUnsafeBufferPointer { (shorts) throws(JPEG.Failure) in
         try shape.withUnsafeBufferPointer { (shape) throws(JPEG.Failure) in
         try JPEG.zigzag.withUnsafeBufferPointer { (zigzag) throws(JPEG.Failure) in
         try withUnsafeTemporaryAllocation(of: Int32.self, capacity: planes) {
@@ -441,6 +458,8 @@ extension JPEG.Data.Spectral {
                         let down: Int = shape[3 * index + 2]
                         let dc: UnsafePointer<Int32> = tables.baseAddress! + 2 * flat * index
                         let ac: UnsafePointer<Int32> = dc + flat
+                        let short: UnsafePointer<Int32> =
+                            shorts.baseAddress! + shortCount * index
 
                         for v: Int in 0 ..< down {
                             for h: Int in 0 ..< across {
@@ -457,7 +476,7 @@ extension JPEG.Data.Spectral {
                                         try Self.decode(
                                             block: scratch.baseAddress!, dc: dc, ac: ac,
                                             zigzag: zigzag, from: &reader,
-                                            predictor: &predictors[plane]
+                                            predictor: &predictors[plane], short: short
                                         )
                                     }
                                     continue
@@ -467,7 +486,7 @@ extension JPEG.Data.Spectral {
                                     try Self.decode(
                                         block: block.baseAddress!, dc: dc, ac: ac,
                                         zigzag: zigzag, from: &reader,
-                                        predictor: &predictors[plane]
+                                        predictor: &predictors[plane], short: short
                                     )
                                 }
                             }
@@ -476,6 +495,7 @@ extension JPEG.Data.Spectral {
                     decoded += 1
                 }
             }
+        }
         }
         }
         }
