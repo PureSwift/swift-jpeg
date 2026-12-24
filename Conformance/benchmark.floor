@@ -9,12 +9,12 @@
 # Raise a figure when CI has shown the new one more than once. Never lower
 # one to make a run pass: that is the regression the file exists to catch.
 
-x86_64  4:2:0 decode 0.58
-x86_64  4:2:0 encode 0.44
-x86_64  4:4:4 decode 0.39
-x86_64  4:4:4 encode 0.33
+x86_64  4:2:0 decode 0.90
+x86_64  4:2:0 encode 0.90
+x86_64  4:4:4 decode 0.90
+x86_64  4:4:4 encode 0.90
 
-aarch64 4:2:0 decode 0.33
-aarch64 4:2:0 encode 0.33
-aarch64 4:4:4 decode 0.38
-aarch64 4:4:4 encode 0.24
+aarch64 4:2:0 decode 0.90
+aarch64 4:2:0 encode 0.78
+aarch64 4:4:4 decode 0.90
+aarch64 4:4:4 encode 0.78
