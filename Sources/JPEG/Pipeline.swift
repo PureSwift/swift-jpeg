@@ -16,8 +16,8 @@ extension JPEG {
     /// Nothing the size of the image is allocated.
     ///
     /// It takes what a baseline file almost always is — eight bits, Huffman
-    /// coded, one scan, gray or Y′CbCr at 4:4:4 or 4:2:0, ending in an EOI
-    /// — and declines everything else by failing to initialize, which
+    /// coded, one scan, gray or Y′CbCr at 4:4:4, 4:2:2 or 4:2:0, ending in
+    /// an EOI — and a progressive file of the same, and declines everything else by failing to initialize, which
     /// leaves the tiers to decode it or to say what is wrong with it. So
     /// the only errors this throws itself are those of the entropy coded
     /// data, and they are the tiers' errors, because the block decoder is
@@ -891,8 +891,9 @@ extension JPEG {
     /// each block of the band onto the stack, and codes it at once into the
     /// output.
     ///
-    /// It takes eight-bit colour pixels to a baseline file at 4:4:4 or
-    /// 4:2:0 with the standard Huffman tables, and declines everything else
+    /// It takes eight-bit pixels to a baseline file at 4:4:4, 4:2:2 or
+    /// 4:2:0, or of one component, with the standard Huffman tables, and to
+    /// a progressive one of the same, and declines everything else
     /// — and anything that goes wrong while coding — by returning `false`,
     /// having written nothing, which leaves the tiers to encode the image
     /// or to report why they cannot.
