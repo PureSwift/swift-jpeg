@@ -431,16 +431,110 @@ void jpeg_accel_dequantize_idct8_bytes_avx2(const int16_t *JPEG_NONNULL levels,
     }
 }
 
+/* One 8-point forward transform across eight vectors, for values that fit
+ * sixteen bits.
+ *
+ * `fdct_pass` again, and the same integers out of it, by a cheaper route.
+ * A 32-bit multiply is the slowest thing that pass does and it does twelve.
+ * Here each lane holds a value that fits its low word, so two of them go
+ * side by side in one lane, and the multiply-and-add that takes a pair of
+ * words by a pair of constants forms `a * j + b * k` in one fast step.
+ * Every output is such a sum, once its terms are gathered:
+ *
+ *     z1 + t13 * c     with z1 = (t12 + t13) * k    is  t13 * (k + c) + t12 * k
+ *
+ * and likewise through the odd half. No product is rounded before its sum
+ * is, so nothing differs but the order of exact additions. */
+TARGET_AVX2 static inline __m256i pair(__m256i a, __m256i b) {
+    return _mm256_blend_epi16(a, _mm256_slli_epi32(b, 16), 0xAA);
+}
+
+TARGET_AVX2 static inline __m256i dot(__m256i pair, int j, int k) {
+    return _mm256_madd_epi16(
+        pair, _mm256_set1_epi32((int)(((uint32_t)(uint16_t)k << 16)
+                                      | (uint16_t)j)));
+}
+
+TARGET_AVX2 static inline void fdct_pass_words(__m256i *d, int drop,
+                                               int evenShift) {
+    __m256i s0 = _mm256_add_epi32(d[0], d[7]);
+    __m256i a7 = _mm256_sub_epi32(d[0], d[7]);
+    __m256i s1 = _mm256_add_epi32(d[1], d[6]);
+    __m256i a6 = _mm256_sub_epi32(d[1], d[6]);
+    __m256i s2 = _mm256_add_epi32(d[2], d[5]);
+    __m256i a5 = _mm256_sub_epi32(d[2], d[5]);
+    __m256i s3 = _mm256_add_epi32(d[3], d[4]);
+    __m256i a4 = _mm256_sub_epi32(d[3], d[4]);
+
+    __m256i t10 = _mm256_add_epi32(s0, s3);
+    __m256i t13 = _mm256_sub_epi32(s0, s3);
+    __m256i t11 = _mm256_add_epi32(s1, s2);
+    __m256i t12 = _mm256_sub_epi32(s1, s2);
+
+    __m256i r0, r4;
+    if (evenShift > 0) {
+        r0 = _mm256_slli_epi32(_mm256_add_epi32(t10, t11), evenShift);
+        r4 = _mm256_slli_epi32(_mm256_sub_epi32(t10, t11), evenShift);
+    } else {
+        r0 = descale(_mm256_add_epi32(t10, t11), -evenShift);
+        r4 = descale(_mm256_sub_epi32(t10, t11), -evenShift);
+    }
+
+    const __m256i even = pair(t13, t12);
+    __m256i r2 = descale(
+        dot(even, FIX_0_541196100 + FIX_0_765366865, FIX_0_541196100), drop);
+    __m256i r6 = descale(
+        dot(even, FIX_0_541196100, FIX_0_541196100 - FIX_1_847759065), drop);
+
+    const __m256i sums = pair(_mm256_add_epi32(a4, a6), _mm256_add_epi32(a5, a7));
+    const __m256i y3 =
+        dot(sums, FIX_1_175875602 - FIX_1_961570560, FIX_1_175875602);
+    const __m256i y4 =
+        dot(sums, FIX_1_175875602, FIX_1_175875602 - FIX_0_390180644);
+
+    const __m256i outer = pair(a4, a7);
+    const __m256i inner = pair(a5, a6);
+    __m256i r7 = descale(
+        _mm256_add_epi32(
+            dot(outer, FIX_0_298631336 - FIX_0_899976223, -FIX_0_899976223), y3),
+        drop);
+    __m256i r1 = descale(
+        _mm256_add_epi32(
+            dot(outer, -FIX_0_899976223, FIX_1_501321110 - FIX_0_899976223), y4),
+        drop);
+    __m256i r5 = descale(
+        _mm256_add_epi32(
+            dot(inner, FIX_2_053119869 - FIX_2_562915447, -FIX_2_562915447), y4),
+        drop);
+    __m256i r3 = descale(
+        _mm256_add_epi32(
+            dot(inner, -FIX_2_562915447, FIX_3_072711026 - FIX_2_562915447), y3),
+        drop);
+
+    d[0] = r0; d[1] = r1; d[2] = r2; d[3] = r3;
+    d[4] = r4; d[5] = r5; d[6] = r6; d[7] = r7;
+}
+
 /* The fused forward transform and quantizer, from eight rows of bytes.
  *
- * `jpeg_accel_fdct8_quantize_avx2` with a different load: an eight-bit
- * image keeps its samples as bytes, and widening a band of them to sixteen
- * bits only to hand them here was a pass over the image for nothing. */
+ * Eight-bit samples keep everything here within sixteen bits. A sample
+ * less its level is at most 128; the first pass gives at most eight of
+ * them scaled by four, which is 4096; and the second pass multiplies sums
+ * of no more than four of those. So the passes are `fdct_pass_words`, and
+ * the coefficients are packed to words and quantized sixteen at a time.
+ *
+ * The quantizer multiplies the magnitude plus its addend, `n`, by a 32-bit
+ * reciprocal and keeps the high half of the product. The reciprocal comes
+ * in halves `h` and `l`, and
+ *
+ *     (n * (h << 16 | l)) >> 32  ==  (n * h + ((n * l) >> 16)) >> 16
+ *
+ * which in words is the high half of `n * h`, and one more when adding the
+ * high half of `n * l` to its low half carries. */
 TARGET_AVX2
 void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
                                           ptrdiff_t stride,
-                                          const uint32_t *JPEG_NONNULL multipliers,
-                                          const uint32_t *JPEG_NONNULL addends,
+                                          const uint16_t *JPEG_NONNULL reciprocals,
                                           int16_t *JPEG_NONNULL levels) {
     const __m256i level = _mm256_set1_epi32(128);
     __m256i d[8];
@@ -451,29 +545,37 @@ void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
     }
 
     transpose8(d);
-    fdct_pass(d, CONST_BITS - PASS_BITS, CONST_BITS - PASS_BITS, PASS_BITS);
+    fdct_pass_words(d, CONST_BITS - PASS_BITS, PASS_BITS);
     transpose8(d);
-    fdct_pass(d, CONST_BITS + PASS_BITS + SCALE_BITS,
-              CONST_BITS + PASS_BITS + SCALE_BITS, -(PASS_BITS + SCALE_BITS));
+    fdct_pass_words(d, CONST_BITS + PASS_BITS + SCALE_BITS,
+                    -(PASS_BITS + SCALE_BITS));
 
-    for (int i = 0; i < 8; i++) {
-        const __m256i multiplier =
-            _mm256_loadu_si256((const __m256i *)(multipliers + i * 8));
+    const __m256i one = _mm256_set1_epi16(1);
+    for (int i = 0; i < 4; i++) {
+        /* Two rows to a register. The pack interleaves their halves and
+         * the permute puts them back in order. */
+        const __m256i value = _mm256_permute4x64_epi64(
+            _mm256_packs_epi32(d[2 * i], d[2 * i + 1]), 0xD8);
+        const __m256i high =
+            _mm256_loadu_si256((const __m256i *)(reciprocals + i * 16));
+        const __m256i low =
+            _mm256_loadu_si256((const __m256i *)(reciprocals + 64 + i * 16));
         const __m256i addend =
-            _mm256_loadu_si256((const __m256i *)(addends + i * 8));
-        const __m256i numerator =
-            _mm256_add_epi32(_mm256_abs_epi32(d[i]), addend);
-        const __m256i even =
-            _mm256_srli_epi64(_mm256_mul_epu32(numerator, multiplier), 32);
-        const __m256i odd =
-            _mm256_mul_epu32(_mm256_srli_epi64(numerator, 32),
-                             _mm256_srli_epi64(multiplier, 32));
-        const __m256i magnitude = _mm256_blend_epi32(even, odd, 0xAA);
-        const __m256i signed32 = _mm256_sign_epi32(magnitude, d[i]);
-        const __m256i packed = _mm256_permute4x64_epi64(
-            _mm256_packs_epi32(signed32, signed32), 0x08);
-        _mm_storeu_si128((__m128i *)(levels + i * 8),
-                         _mm256_castsi256_si128(packed));
+            _mm256_loadu_si256((const __m256i *)(reciprocals + 128 + i * 16));
+
+        const __m256i n = _mm256_add_epi16(_mm256_abs_epi16(value), addend);
+        const __m256i top = _mm256_mulhi_epu16(n, high);
+        const __m256i bottom = _mm256_mullo_epi16(n, high);
+        const __m256i sum =
+            _mm256_add_epi16(bottom, _mm256_mulhi_epu16(n, low));
+        /* All ones where the sum did not wrap: it is then no less than
+         * what was added to. One, plus that, is the carry. */
+        const __m256i kept =
+            _mm256_cmpeq_epi16(_mm256_min_epu16(sum, bottom), bottom);
+        const __m256i magnitude =
+            _mm256_add_epi16(_mm256_add_epi16(top, one), kept);
+        _mm256_storeu_si256((__m256i *)(levels + i * 16),
+                            _mm256_sign_epi16(magnitude, value));
     }
 }
 
@@ -519,10 +621,9 @@ void jpeg_accel_dequantize_idct8_bytes_avx2(const int16_t *JPEG_NONNULL levels,
 
 void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
                                           ptrdiff_t stride,
-                                          const uint32_t *JPEG_NONNULL multipliers,
-                                          const uint32_t *JPEG_NONNULL addends,
+                                          const uint16_t *JPEG_NONNULL reciprocals,
                                           int16_t *JPEG_NONNULL levels) {
-    (void)samples; (void)stride; (void)multipliers; (void)addends; (void)levels;
+    (void)samples; (void)stride; (void)reciprocals; (void)levels;
 }
 
 #endif
