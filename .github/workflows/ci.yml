@@ -141,6 +141,36 @@ jobs:
             | tar xz -C /opt
           echo "/opt/cmake-${version}-linux-${arch}/bin" >> "$GITHUB_PATH"
 
+      # A libjpeg-turbo 3 as well, for what only its API can ask for:
+      # arithmetic coding, twelve-bit samples and lossless files, which the
+      # packaged 2.x has no functions for. No distribution this job runs on
+      # packages a 3, so it is built here, the library alone, which takes
+      # under a minute. Its SIMD is required and not merely wanted: built
+      # without, it would be a slower library than the one anybody uses, and
+      # the comparison would flatter this one. That needs an assembler on
+      # x86_64 and nothing on aarch64.
+      #
+      # Not building is not an error, as with the package: the script then
+      # compares what the 2.x API reaches and says nothing of the rest.
+      - name: libjpeg-turbo 3
+        env:
+          CC: clang
+        run: |
+          version=3.1.3
+          apt-get install -y --no-install-recommends nasm
+          if curl -fsSL "https://github.com/libjpeg-turbo/libjpeg-turbo/archive/refs/tags/${version}.tar.gz" \
+              | tar xz -C /opt \
+            && cmake -S "/opt/libjpeg-turbo-${version}" -B /opt/libjpeg-turbo-3 -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC=OFF -DWITH_JAVA=OFF \
+              -DREQUIRE_SIMD=ON | grep -E 'VERSION =|SIMD' \
+            && cmake --build /opt/libjpeg-turbo-3 --target turbojpeg > /dev/null \
+            && [ -e /opt/libjpeg-turbo-3/libturbojpeg.so.0 ]
+          then
+            echo "TURBOJPEG3_DIR=/opt/libjpeg-turbo-3" >> "$GITHUB_ENV"
+          else
+            echo "::warning::libjpeg-turbo ${version} did not build; the 3.x cases will not be compared"
+          fi
+
       # One C program against both libraries, on the same runner in the same
       # minute. It is the only place the two are measured side by side, and a
       # figure for one of them taken anywhere else says nothing about the
