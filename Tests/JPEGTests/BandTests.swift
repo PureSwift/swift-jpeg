@@ -1188,11 +1188,18 @@ extension AccelerateTests {
 
         #expect(try attempt(image, .init()).0)
         #expect(try attempt(image, .init(subsampling: .s444)).0)
+        #expect(try attempt(image, .init(progressive: true)).0)
+        #expect(try attempt(image, .init(progressive: true, optimizeHuffman: true)).0)
 
         let declined: [JPEG.EncodeOptions] = [
             .init(subsampling: .s422),
             .init(subsampling: .gray),
-            .init(progressive: true),
+            .init(subsampling: .s422, progressive: true),
+            .init(progressive: true, arithmetic: true),
+            // A progressive file is not held to factors of eight bits, and
+            // at this quality its tables have larger ones, which the
+            // kernel that divides by them has no form for.
+            .init(quality: 5, progressive: true),
             .init(arithmetic: true),
             .init(optimizeHuffman: true),
         ]
