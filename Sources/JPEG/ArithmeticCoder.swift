@@ -67,12 +67,12 @@ extension JPEG.Arithmetic {
         public mutating func decode(_ context: inout Context) -> Int {
             // Renormalize first, per D.2.6, pulling in input as needed.
             while self.a < 0x8000 {
-                self.ct -= 1
+                self.ct &-= 1
                 if self.ct < 0 {
-                    self.c = self.c << 8 | self.byte()
-                    self.ct += 8
+                    self.c = self.c &<< 8 | self.byte()
+                    self.ct &+= 8
                     if self.ct < 0 {
-                        self.ct += 1
+                        self.ct &+= 1
                         if self.ct == 0 {
                             // Two initial bytes are in; the interval is now
                             // meaningful.
@@ -80,7 +80,7 @@ extension JPEG.Arithmetic {
                         }
                     }
                 }
-                self.a <<= 1
+                self.a &<<= 1
             }
 
             // The sense *before* any update. The decoded symbol is defined
@@ -101,12 +101,12 @@ extension JPEG.Arithmetic {
                 sense | .init(truncatingIfNeeded: state.mps)
             }
 
-            var temp: Int32 = self.a - state.qe
+            var temp: Int32 = self.a &- state.qe
             self.a = temp
-            temp <<= Int32(self.ct)
+            temp &<<= Int32(truncatingIfNeeded: self.ct)
 
             if self.c >= temp {
-                self.c -= temp
+                self.c &-= temp
                 // The offset fell in the lower subinterval. That normally means
                 // the less probable symbol — unless the interval has shrunk
                 // past the estimate, in which case the roles have exchanged.
@@ -212,14 +212,14 @@ extension JPEG.Arithmetic {
             let sense: UInt8 = context & 0x80
             let state: State = JPEG.Arithmetic.states[.init(context & 0x7F)]
 
-            self.a -= state.qe
+            self.a &-= state.qe
 
             if value != .init(sense >> 7) {
                 // The less probable symbol. The interval exchange below affects
                 // only the arithmetic; the state always advances along the LPS
                 // path, because the encoder knows what it just wrote.
                 if self.a >= state.qe {
-                    self.c += self.a
+                    self.c &+= self.a
                     self.a = state.qe
                 }
                 context = sense ^ (state.exchange ? 0x80 : 0)
@@ -231,29 +231,29 @@ extension JPEG.Arithmetic {
                     return
                 }
                 if self.a < state.qe {
-                    self.c += self.a
+                    self.c &+= self.a
                     self.a = state.qe
                 }
                 context = sense | .init(truncatingIfNeeded: state.mps)
             }
 
             repeat {
-                self.a <<= 1
-                self.c <<= 1
-                self.ct -= 1
+                self.a &<<= 1
+                self.c &<<= 1
+                self.ct &-= 1
                 if self.ct == 0 {
-                    let temp: Int32 = self.c >> 19
+                    let temp: Int32 = self.c &>> 19
                     if temp > 0xFF {
                         self.carry()
                         self.buffer = .init(temp & 0xFF)
                     } else if temp == 0xFF {
-                        self.stacked += 1
+                        self.stacked &+= 1
                     } else {
                         self.settle()
                         self.buffer = .init(temp & 0xFF)
                     }
                     self.c &= 0x7FFFF
-                    self.ct += 8
+                    self.ct &+= 8
                 }
             } while self.a < 0x8000
         }
