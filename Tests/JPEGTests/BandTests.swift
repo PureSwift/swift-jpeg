@@ -169,9 +169,15 @@ extension AccelerateTests {
             var factors: [UInt16] = .init(repeating: 1, count: 64)
             let dense: Int = [1, 3, 10, 64][round & 3]
             let wild: Bool = round % 5 == 0
+            // One round in three keeps to the first four rows and columns:
+            // the blocks a kernel may have a shorter way with, which it
+            // must come to the same samples by.
+            let corner: Bool = round % 3 == 0
             for _: Int in 0 ..< dense {
                 let raw: UInt64 = noise.next()
-                let z: Int = .init(raw >> 8 & 63)
+                let z: Int = corner
+                    ? .init(raw >> 8 & 3) << 3 | .init(raw >> 11 & 3)
+                    : .init(raw >> 8 & 63)
                 if wild {
                     levels[z] = .init(truncatingIfNeeded: raw >> 20)
                     factors[z] = .init(truncatingIfNeeded: raw >> 40)
