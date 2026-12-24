@@ -342,6 +342,107 @@ print(String(format: "  pack     portable %@  %@ %@  %.2fx  (%d pixels)",
              seconds(portableForwardColor), accelerator, seconds(accelForwardColor),
              forwardColorRatio, pixelCount))
 
+// MARK: - the stages of a megapixel
+
+// What the kernels cost on the work of one 4:2:0 megapixel, each called as
+// many times as coding that image calls it. Set beside the end-to-end times
+// these say where the rest goes, which is to the entropy coder: the one
+// stage that is not a kernel and cannot be timed apart from the others.
+//
+// The samples are noise. Every kernel here does the same arithmetic whatever
+// it is given, so nothing is flattered by that.
+func timeStages() -> [(String, Double)] {
+    let lumaBlocks: Int = pixelCount / 64
+    let codedBlocks: Int = lumaBlocks + lumaBlocks / 2
+    var state: UInt64 = 0x243F6A8885A308D3
+    let noise: [UInt8] = (0 ..< pixelCount * 3 + 64).map { _ in
+        state ^= state >> 12; state ^= state << 25; state ^= state >> 27
+        return .init(truncatingIfNeeded: (state &* 2685821657736338717) >> 56)
+    }
+    // A factor of sixteen everywhere: the multiplier's halves, then the
+    // addend.
+    let reciprocals: [UInt16] = .init(repeating: 0x1000, count: 64)
+        + .init(repeating: 0, count: 64) + .init(repeating: 8, count: 64)
+    let factors: [UInt16] = .init(repeating: 16, count: 64)
+    let levels: [Int16] = (0 ..< codedBlocks * 64).map {
+        $0 % 64 < 6 ? .init(truncatingIfNeeded: coefficients[$0 % coefficients.count] >> 4) : 0
+    }
+    var planes: [UInt8] = .init(repeating: 0, count: pixelCount * 3 + 64)
+    var block: [Int16] = .init(repeating: 0, count: 64)
+
+    return noise.withUnsafeBufferPointer { noise in
+        planes.withUnsafeMutableBufferPointer { planes in
+            let input: UnsafePointer<UInt8> = noise.baseAddress!
+            let output: UnsafeMutablePointer<UInt8> = planes.baseAddress!
+            let half: Int = pixelCount / 4
+            var stages: [(String, Double)] = []
+
+            stages.append(("pixels to planes", best(reps) {
+                JPEG.Kernel.forwardColorTransformBytes(
+                    input, 3, 0, 1, 2, pixelCount,
+                    output, output + pixelCount, output + 2 * pixelCount
+                )
+            }))
+            stages.append(("chroma halved", best(reps) {
+                for plane: Int in 0 ..< 2 {
+                    for row: Int in 0 ..< side / 2 {
+                        JPEG.Kernel.boxPairsBytes(
+                            input + plane * pixelCount + 2 * row * side,
+                            input + plane * pixelCount + (2 * row + 1) * side,
+                            side / 2, output + plane * half + row * (side / 2)
+                        )
+                    }
+                }
+            }))
+            stages.append(("transform, quantize", block.withUnsafeMutableBufferPointer { block in
+                reciprocals.withUnsafeBufferPointer { reciprocals in
+                    best(reps) {
+                        for i: Int in 0 ..< codedBlocks {
+                            _ = JPEG.Kernel.forwardTransformQuantizeBytes(
+                                input + i * 64, 8, reciprocals.baseAddress!, block.baseAddress!
+                            )
+                        }
+                    }
+                }
+            }))
+            stages.append(("dequantize, transform", levels.withUnsafeBufferPointer { levels in
+                factors.withUnsafeBufferPointer { factors in
+                    best(reps) {
+                        for i: Int in 0 ..< codedBlocks {
+                            JPEG.Kernel.inverseTransformBytes(
+                                levels.baseAddress! + i * 64, factors.baseAddress!,
+                                output + i * 64, 8
+                            )
+                        }
+                    }
+                }
+            }))
+            stages.append(("chroma doubled", best(reps) {
+                for plane: Int in 0 ..< 2 {
+                    for row: Int in 0 ..< side - 1 {
+                        JPEG.Kernel.upsamplePairsBytes(
+                            input + plane * half + (row / 2) * (side / 2) + 1,
+                            input + plane * half + (row / 2 + 1) * (side / 2) + 1,
+                            side / 2 - 2, 3, 1, output + plane * pixelCount + row * side
+                        )
+                    }
+                }
+            }))
+            stages.append(("planes to pixels", best(reps) {
+                JPEG.Kernel.colorTransformBytes(
+                    input, input + pixelCount, input + 2 * pixelCount, pixelCount, output
+                )
+            }))
+            return stages
+        }
+    }
+}
+
+print("stages of a 4:2:0 megapixel, \(accelerator)")
+for (name, time): (String, Double) in timeStages() {
+    print("  \(name.padding(toLength: 22, withPad: " ", startingAt: 0)) \(seconds(time))")
+}
+
 // MARK: - the check
 
 guard checking else {
