@@ -852,6 +852,41 @@ extension AccelerateTests {
         #expect(mismatches == 0)
     }
 
+    /// The table the byte kernels divide by, on every factor it takes and
+    /// every numerator its argument covers, against division itself.
+    ///
+    /// The kernels are compared with each other on blocks, which reach
+    /// only the numerators those blocks happen to make. This is the
+    /// arithmetic alone and all of it.
+    @Test("a scaled table divides exactly")
+    func scaledDivides() throws {
+        var wrong: Int = 0
+        for factor: UInt16 in 1 ... 255 {
+            let table: JPEG.Table.Quantization = .init(
+                factors: .init(repeating: factor, count: 64), target: 0, precision: .uint8
+            )
+            let scaled: [UInt16] = try #require(table.scaled)
+            let (multiplier, scale, addend): (Int, Int, Int) =
+                (.init(scaled[63]), .init(scaled[127]), .init(scaled[191]))
+            // What the kernels rely on to keep each step in a word.
+            if multiplier >= 1 << 15 || scale > 1 << 14 || addend != factor / 2 {
+                wrong += 1
+            }
+            for n: Int in 0 ..< 1 << 14 where (((n * multiplier) >> 13) * scale) >> 15 != n / Int(factor) {
+                wrong += 1
+            }
+        }
+        #expect(wrong == 0)
+
+        for factor: UInt16 in [0, 256, 1000] {
+            var factors: [UInt16] = .init(repeating: 16, count: 64)
+            factors[37] = factor
+            #expect(JPEG.Table.Quantization(
+                factors: factors, target: 0, precision: .uint16
+            ).scaled == nil)
+        }
+    }
+
     /// Any block of bytes at all, under the tables of several qualities:
     /// with eight-bit samples there is no input out of range, so the two
     /// are held to equality throughout.
@@ -864,7 +899,7 @@ extension AccelerateTests {
         for kind: JPEG.Table.Quantization.Standard in [.luminance, .chrominance] {
             let table: JPEG.Table.Quantization =
                 .standard(kind, quality: quality, target: 0, baseline: true)
-            let reciprocal: [UInt16] = try #require(table.reciprocal(precision: 8)?.halved)
+            let reciprocal: [UInt16] = try #require(table.scaled)
             let narrowed: (multipliers: [UInt32], addends: [UInt32]) =
                 try #require(table.reciprocal(precision: 8)?.narrowed)
 
@@ -902,7 +937,7 @@ extension AccelerateTests {
                     // The portable kernel is itself held to what the tiers
                     // make of the block: their transform and quantizer, in
                     // rows, put in zigzag order here.
-                    if round < 40 {
+                    if round < 200 {
                         let wide: [UInt16] = (0 ..< 64).map {
                             .init(samples[($0 >> 3) * stride + $0 & 7])
                         }
