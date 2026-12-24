@@ -530,12 +530,20 @@ TARGET_AVX2 static inline void fdct_pass_words(__m256i *d, int drop,
  *     (n * (h << 16 | l)) >> 32  ==  (n * h + ((n * l) >> 16)) >> 16
  *
  * which in words is the high half of `n * h`, and one more when adding the
- * high half of `n * l` to its low half carries. */
+ * high half of `n * l` to its low half carries.
+ *
+ * The levels are then put in zigzag order, which is the order they are
+ * coded in, and the ones that are not zero are marked in the mask handed
+ * back. A coder that had them in rows would look each one's place up; here
+ * the eight rows of output are each gathered from the rows that feed them
+ * by byte shuffles, whose masks are the zigzag written out. */
+#define N ((char)0x80)
+
 TARGET_AVX2
-void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
-                                          ptrdiff_t stride,
-                                          const uint16_t *JPEG_NONNULL reciprocals,
-                                          int16_t *JPEG_NONNULL levels) {
+uint64_t jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
+                                              ptrdiff_t stride,
+                                              const uint16_t *JPEG_NONNULL reciprocals,
+                                              int16_t *JPEG_NONNULL levels) {
     const __m256i level = _mm256_set1_epi32(128);
     __m256i d[8];
     for (int i = 0; i < 8; i++) {
@@ -551,6 +559,7 @@ void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
                     -(PASS_BITS + SCALE_BITS));
 
     const __m256i one = _mm256_set1_epi16(1);
+    __m128i r[8];
     for (int i = 0; i < 4; i++) {
         /* Two rows to a register. The pack interleaves their halves and
          * the permute puts them back in order. */
@@ -574,10 +583,126 @@ void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
             _mm256_cmpeq_epi16(_mm256_min_epu16(sum, bottom), bottom);
         const __m256i magnitude =
             _mm256_add_epi16(_mm256_add_epi16(top, one), kept);
-        _mm256_storeu_si256((__m256i *)(levels + i * 16),
-                            _mm256_sign_epi16(magnitude, value));
+        const __m256i signed16 = _mm256_sign_epi16(magnitude, value);
+        r[2 * i] = _mm256_castsi256_si128(signed16);
+        r[2 * i + 1] = _mm256_extracti128_si256(signed16, 1);
     }
+
+    __m128i z[8];
+    z[0] = _mm_or_si128(
+        _mm_or_si128(
+        _mm_shuffle_epi8(
+            r[0], _mm_setr_epi8(0, 1, 2, 3, N, N, N, N, N, N, 4, 5, 6, 7, N, N)),
+        _mm_shuffle_epi8(
+            r[1], _mm_setr_epi8(N, N, N, N, 0, 1, N, N, 2, 3, N, N, N, N, 4, 5))),
+        _mm_shuffle_epi8(
+            r[2], _mm_setr_epi8(N, N, N, N, N, N, 0, 1, N, N, N, N, N, N, N, N)));
+    z[1] = _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_shuffle_epi8(
+            r[0], _mm_setr_epi8(N, N, N, N, N, N, N, N, N, N, N, N, 8, 9, 10, 11)),
+        _mm_shuffle_epi8(
+            r[1], _mm_setr_epi8(N, N, N, N, N, N, N, N, N, N, 6, 7, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[2], _mm_setr_epi8(2, 3, N, N, N, N, N, N, 4, 5, N, N, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[3], _mm_setr_epi8(N, N, 0, 1, N, N, 2, 3, N, N, N, N, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[4], _mm_setr_epi8(N, N, N, N, 0, 1, N, N, N, N, N, N, N, N, N, N)));
+    z[2] = _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_shuffle_epi8(
+            r[1], _mm_setr_epi8(8, 9, N, N, N, N, N, N, N, N, N, N, N, N, N, N)),
+        _mm_shuffle_epi8(
+            r[2], _mm_setr_epi8(N, N, 6, 7, N, N, N, N, N, N, N, N, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[3], _mm_setr_epi8(N, N, N, N, 4, 5, N, N, N, N, N, N, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[4], _mm_setr_epi8(N, N, N, N, N, N, 2, 3, N, N, N, N, N, N, 4, 5))),
+        _mm_shuffle_epi8(
+            r[5], _mm_setr_epi8(N, N, N, N, N, N, N, N, 0, 1, N, N, 2, 3, N, N))),
+        _mm_shuffle_epi8(
+            r[6], _mm_setr_epi8(N, N, N, N, N, N, N, N, N, N, 0, 1, N, N, N, N)));
+    z[3] = _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_shuffle_epi8(
+            r[0], _mm_setr_epi8(N, N, N, N, N, N, 12, 13, 14, 15, N, N, N, N, N, N)),
+        _mm_shuffle_epi8(
+            r[1], _mm_setr_epi8(N, N, N, N, 10, 11, N, N, N, N, 12, 13, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[2], _mm_setr_epi8(N, N, 8, 9, N, N, N, N, N, N, N, N, 10, 11, N, N))),
+        _mm_shuffle_epi8(
+            r[3], _mm_setr_epi8(6, 7, N, N, N, N, N, N, N, N, N, N, N, N, 8, 9)));
+    z[4] = _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_shuffle_epi8(
+            r[4], _mm_setr_epi8(6, 7, N, N, N, N, N, N, N, N, N, N, N, N, 8, 9)),
+        _mm_shuffle_epi8(
+            r[5], _mm_setr_epi8(N, N, 4, 5, N, N, N, N, N, N, N, N, 6, 7, N, N))),
+        _mm_shuffle_epi8(
+            r[6], _mm_setr_epi8(N, N, N, N, 2, 3, N, N, N, N, 4, 5, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[7], _mm_setr_epi8(N, N, N, N, N, N, 0, 1, 2, 3, N, N, N, N, N, N)));
+    z[5] = _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_shuffle_epi8(
+            r[1], _mm_setr_epi8(N, N, N, N, 14, 15, N, N, N, N, N, N, N, N, N, N)),
+        _mm_shuffle_epi8(
+            r[2], _mm_setr_epi8(N, N, 12, 13, N, N, 14, 15, N, N, N, N, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[3], _mm_setr_epi8(10, 11, N, N, N, N, N, N, 12, 13, N, N, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[4], _mm_setr_epi8(N, N, N, N, N, N, N, N, N, N, 10, 11, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[5], _mm_setr_epi8(N, N, N, N, N, N, N, N, N, N, N, N, 8, 9, N, N))),
+        _mm_shuffle_epi8(
+            r[6], _mm_setr_epi8(N, N, N, N, N, N, N, N, N, N, N, N, N, N, 6, 7)));
+    z[6] = _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_or_si128(
+        _mm_shuffle_epi8(
+            r[3], _mm_setr_epi8(N, N, N, N, N, N, N, N, N, N, 14, 15, N, N, N, N)),
+        _mm_shuffle_epi8(
+            r[4], _mm_setr_epi8(N, N, N, N, N, N, N, N, 12, 13, N, N, 14, 15, N, N))),
+        _mm_shuffle_epi8(
+            r[5], _mm_setr_epi8(N, N, N, N, N, N, 10, 11, N, N, N, N, N, N, 12, 13))),
+        _mm_shuffle_epi8(
+            r[6], _mm_setr_epi8(N, N, N, N, 8, 9, N, N, N, N, N, N, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[7], _mm_setr_epi8(4, 5, 6, 7, N, N, N, N, N, N, N, N, N, N, N, N)));
+    z[7] = _mm_or_si128(
+        _mm_or_si128(
+        _mm_shuffle_epi8(
+            r[5], _mm_setr_epi8(N, N, N, N, N, N, N, N, 14, 15, N, N, N, N, N, N)),
+        _mm_shuffle_epi8(
+            r[6], _mm_setr_epi8(10, 11, N, N, N, N, 12, 13, N, N, 14, 15, N, N, N, N))),
+        _mm_shuffle_epi8(
+            r[7], _mm_setr_epi8(N, N, 8, 9, 10, 11, N, N, N, N, N, N, 12, 13, 14, 15)));
+
+    const __m128i zero = _mm_setzero_si128();
+    uint64_t zeros = 0;
+    for (int i = 0; i < 4; i++) {
+        _mm_storeu_si128((__m128i *)(levels + 16 * i), z[2 * i]);
+        _mm_storeu_si128((__m128i *)(levels + 16 * i + 8), z[2 * i + 1]);
+        const __m128i empty = _mm_packs_epi16(_mm_cmpeq_epi16(z[2 * i], zero),
+                                              _mm_cmpeq_epi16(z[2 * i + 1], zero));
+        zeros |= (uint64_t)(uint32_t)_mm_movemask_epi8(empty) << (16 * i);
+    }
+    return ~zeros;
 }
+
+#undef N
 
 #else
 
@@ -619,11 +744,12 @@ void jpeg_accel_dequantize_idct8_bytes_avx2(const int16_t *JPEG_NONNULL levels,
     (void)levels; (void)factors; (void)rows; (void)stride;
 }
 
-void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
-                                          ptrdiff_t stride,
-                                          const uint16_t *JPEG_NONNULL reciprocals,
-                                          int16_t *JPEG_NONNULL levels) {
+uint64_t jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
+                                              ptrdiff_t stride,
+                                              const uint16_t *JPEG_NONNULL reciprocals,
+                                              int16_t *JPEG_NONNULL levels) {
     (void)samples; (void)stride; (void)reciprocals; (void)levels;
+    return 0;
 }
 
 #endif
