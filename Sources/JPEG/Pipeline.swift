@@ -935,6 +935,160 @@ extension JPEG.BandEncoder {
         (out + extent).update(repeating: out[extent - 1], count: pitch - extent)
     }
 
+    /// The samples of one row of MCUs, as bytes: the band the encoders
+    /// transform their blocks from.
+    ///
+    /// A row of MCUs of the caller's pixels is converted here a row of
+    /// pixels at a time, the chroma halved if it is to be, and every plane
+    /// filled out to whole MCUs the way the tiers fill one out: rows below
+    /// the image repeat its last, and columns past it its last column.
+    ///
+    /// The progressive encoder's. The baseline encoder fills its band with
+    /// the same steps written out in its own loop, and not through this:
+    /// made to share it, that loop — which codes each block as it is
+    /// transformed, and is the whole of a baseline encode — came out 38
+    /// instructions a block longer, 2.5% of the encode, for holding its
+    /// pointers where a call could see them.
+    struct Bands {
+        /// The luma of the row of MCUs: `8 * sampling` rows of `lumaPitch`.
+        let luma: UnsafeMutablePointer<UInt8>
+        /// Each chroma plane of it: eight rows of `chromaPitch`.
+        let cb: UnsafeMutablePointer<UInt8>
+        let cr: UnsafeMutablePointer<UInt8>
+        let lumaPitch: Int
+        let chromaPitch: Int
+
+        /// With the chroma halved: the two full-width rows a chroma row is
+        /// made from.
+        private let cbPair: UnsafeMutablePointer<UInt8>
+        private let crPair: UnsafeMutablePointer<UInt8>
+        /// The sampling of the luma: 1, or 2 with the chroma halved.
+        private let sampling: Int
+        private let width: Int
+        private let height: Int
+        private let pixels: UnsafePointer<UInt8>
+        private let stride: Int
+        private let size: Int32
+        private let red: Int32
+        private let green: Int32
+        private let blue: Int32
+        private let convert: JPEG.Kernel.ForwardColorTransformBytes
+        private let boxes: JPEG.Kernel.BoxPairsBytes
+
+        /// How many bytes of storage a band takes.
+        static func bytes(luma sampling: Int, mcus: (x: Int, y: Int)) -> Int {
+            let lumaPitch: Int = mcus.x * 8 * sampling
+            let pairs: Int = sampling == 2 ? 4 * lumaPitch : 0
+            return lumaPitch * 8 * sampling + 2 * mcus.x * 8 * 8 + pairs
+        }
+
+        /// -   Parameter storage: ``bytes(luma:mcus:)`` bytes, which need
+        ///     hold nothing.
+        init(
+            storage: UnsafeMutablePointer<UInt8>,
+            luma sampling: Int,
+            mcus: (x: Int, y: Int),
+            width: Int,
+            height: Int,
+            pixels: UnsafePointer<UInt8>,
+            stride: Int,
+            format: JPEG.PixelFormat
+        ) {
+            self.lumaPitch = mcus.x * 8 * sampling
+            self.chromaPitch = mcus.x * 8
+            let chromaBytes: Int = self.chromaPitch * 8
+            self.luma = storage
+            self.cb = self.luma + self.lumaPitch * 8 * sampling
+            self.cr = self.cb + chromaBytes
+            self.cbPair = self.cr + chromaBytes
+            self.crPair = self.cbPair + (sampling == 2 ? 2 * self.lumaPitch : 0)
+            self.sampling = sampling
+            self.width = width
+            self.height = height
+            self.pixels = pixels
+            self.stride = stride
+            self.size = .init(format.size)
+            self.red = .init(format.red)
+            self.green = .init(format.green)
+            self.blue = .init(format.blue)
+            self.convert = JPEG.Kernel.forwardColorTransformBytes
+            self.boxes = JPEG.Kernel.boxPairsBytes
+        }
+
+        /// Fills the band with row `row` of MCUs. The rows of MCUs must be
+        /// loaded in order: a row below the image is a copy of the one
+        /// above it in the band.
+        @inline(__always)
+        func load(row: Int) {
+            let lumaBand: UnsafeMutablePointer<UInt8> = self.luma
+            let cbBand: UnsafeMutablePointer<UInt8> = self.cb
+            let crBand: UnsafeMutablePointer<UInt8> = self.cr
+            let lumaPitch: Int = self.lumaPitch
+            let chromaPitch: Int = self.chromaPitch
+            let luma: Int = self.sampling
+            let width: Int = self.width
+            let height: Int = self.height
+            let lumaRows: Int = 8 * luma
+
+            let top: Int = row * lumaRows
+            for j: Int in 0 ..< lumaRows {
+                let y: Int = top + j
+                let lumaRow: UnsafeMutablePointer<UInt8> = lumaBand + j * lumaPitch
+                guard y < height else {
+                    lumaRow.update(from: lumaRow - lumaPitch, count: lumaPitch)
+                    if luma == 1 {
+                        let cb: UnsafeMutablePointer<UInt8> = cbBand + j * chromaPitch
+                        let cr: UnsafeMutablePointer<UInt8> = crBand + j * chromaPitch
+                        cb.update(from: cb - chromaPitch, count: chromaPitch)
+                        cr.update(from: cr - chromaPitch, count: chromaPitch)
+                    } else if j & 1 == 0 {
+                        let cb: UnsafeMutablePointer<UInt8> = cbBand + (j >> 1) * chromaPitch
+                        let cr: UnsafeMutablePointer<UInt8> = crBand + (j >> 1) * chromaPitch
+                        cb.update(from: cb - chromaPitch, count: chromaPitch)
+                        cr.update(from: cr - chromaPitch, count: chromaPitch)
+                    }
+                    continue
+                }
+
+                let source: UnsafePointer<UInt8> = self.pixels + y * self.stride
+                if luma == 1 {
+                    let cb: UnsafeMutablePointer<UInt8> = cbBand + j * chromaPitch
+                    let cr: UnsafeMutablePointer<UInt8> = crBand + j * chromaPitch
+                    self.convert(
+                        source, self.size, self.red, self.green, self.blue, width, lumaRow, cb, cr
+                    )
+                    (cb + width).update(repeating: cb[width - 1], count: chromaPitch - width)
+                    (cr + width).update(repeating: cr[width - 1], count: chromaPitch - width)
+                } else {
+                    let cb: UnsafeMutablePointer<UInt8> = self.cbPair + (j & 1) * lumaPitch
+                    let cr: UnsafeMutablePointer<UInt8> = self.crPair + (j & 1) * lumaPitch
+                    self.convert(
+                        source, self.size, self.red, self.green, self.blue, width, lumaRow, cb, cr
+                    )
+                    // A chroma row is made when its second row arrives,
+                    // or from its first alone when the image ends there.
+                    let last: Bool = y == height - 1
+                    if j & 1 == 1 || last {
+                        let single: Bool = j & 1 == 0
+                        JPEG.BandEncoder.reduce(
+                            above: self.cbPair, below: single ? nil : self.cbPair + lumaPitch,
+                            width: width, into: cbBand + (j >> 1) * chromaPitch,
+                            pitch: chromaPitch, kernel: self.boxes
+                        )
+                        JPEG.BandEncoder.reduce(
+                            above: self.crPair, below: single ? nil : self.crPair + lumaPitch,
+                            width: width, into: crBand + (j >> 1) * chromaPitch,
+                            pitch: chromaPitch, kernel: self.boxes
+                        )
+                    }
+                }
+                (lumaRow + width).update(
+                    repeating: lumaRow[width - 1], count: lumaPitch - width
+                )
+            }
+        }
+    }
+
     /// How many entries ``shortcuts(of:)`` makes: sixteen runs of zeros by
     /// the 64 values from -32 through 31.
     static var shortcutCount: Int { 16 * 64 }
