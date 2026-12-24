@@ -127,9 +127,7 @@ extension JPEG.Data.Spectral {
 
         if first == 0 {
         // -- the DC difference -----------------------------------------------
-        var dc: [JPEG.Arithmetic.Context] = statistics.dc[component.dc] ?? .init(
-            repeating: 0, count: 64
-        )
+        var dc: [JPEG.Arithmetic.Context] = statistics.take(dc: component.dc)
         let base: Int = statistics.contexts[slot]
         let coefficient: Int32 =
             .init(self.planes[plane][x: block.x, y: block.y, z: 0]) >> Int32(shift)
@@ -189,18 +187,16 @@ extension JPEG.Data.Spectral {
                 coder.encode(&dc[index], bit & difference != 0 ? 1 : 0)
             }
         }
-        statistics.dc[component.dc] = dc
+        statistics.give(dc: component.dc, &dc)
         }
         guard end > 0 else {
             return
         }
 
         // -- the AC coefficients ---------------------------------------------
-        var ac: [JPEG.Arithmetic.Context] = statistics.ac[component.ac] ?? .init(
-            repeating: 0, count: 256
-        )
+        var ac: [JPEG.Arithmetic.Context] = statistics.take(ac: component.ac)
         defer {
-            statistics.ac[component.ac] = ac
+            statistics.give(ac: component.ac, &ac)
         }
 
         // The last nonzero coefficient, so the end-of-block decision is posed
@@ -210,9 +206,18 @@ extension JPEG.Data.Spectral {
         // its sign.
         self.planes[plane].withBlock(x: block.x, y: block.y) {
             (natural: UnsafeBufferPointer<Int16>) in
+        // The bins and the zigzag order through pointers, as the decoder
+        // has them and for its reason: a decision is otherwise a check of
+        // an index into each.
+        ac.withUnsafeMutableBufferPointer {
+            (bins: inout UnsafeMutableBufferPointer<JPEG.Arithmetic.Context>) in
+        let ac: UnsafeMutablePointer<JPEG.Arithmetic.Context> = bins.baseAddress!
+        JPEG.zigzag.withUnsafeBufferPointer { (order: UnsafeBufferPointer<Int>) in
+        let zigzag: UnsafePointer<Int> = order.baseAddress!
+        let natural: UnsafePointer<Int16> = natural.baseAddress!
         @inline(__always)
         func level(_ k: Int) -> (magnitude: Int, negative: Bool) {
-            let value: Int = .init(natural[JPEG.zigzag[k]])
+            let value: Int = .init(natural[zigzag[k]])
             return (Int(value.magnitude) >> shift, value < 0)
         }
 
@@ -279,6 +284,8 @@ extension JPEG.Data.Spectral {
             coder.encode(&ac[3 * (k - 1)], 1)
         }
         }
+        }
+        }
     }
 
     /// Encodes one more bit of each coefficient of a band, T.81 G.1.3.3:
@@ -292,19 +299,26 @@ extension JPEG.Data.Spectral {
         coder: inout JPEG.Arithmetic.Encoder,
         statistics: inout JPEG.Arithmetic.Statistics
     ) {
-        var ac: [JPEG.Arithmetic.Context] = statistics.ac[component.ac] ?? .init(
-            repeating: 0, count: 256
-        )
+        var ac: [JPEG.Arithmetic.Context] = statistics.take(ac: component.ac)
         defer {
-            statistics.ac[component.ac] = ac
+            statistics.give(ac: component.ac, &ac)
         }
 
         self.planes[plane].withBlock(x: block.x, y: block.y) {
             (natural: UnsafeBufferPointer<Int16>) in
+        // The bins and the zigzag order through pointers, as the decoder
+        // has them and for its reason: a decision is otherwise a check of
+        // an index into each.
+        ac.withUnsafeMutableBufferPointer {
+            (bins: inout UnsafeMutableBufferPointer<JPEG.Arithmetic.Context>) in
+        let ac: UnsafeMutablePointer<JPEG.Arithmetic.Context> = bins.baseAddress!
+        JPEG.zigzag.withUnsafeBufferPointer { (order: UnsafeBufferPointer<Int>) in
+        let zigzag: UnsafePointer<Int> = order.baseAddress!
+        let natural: UnsafePointer<Int16> = natural.baseAddress!
         /// The magnitude of a coefficient down to the bit this scan sends.
         @inline(__always)
         func level(_ k: Int) -> (magnitude: Int, negative: Bool) {
-            let value: Int = .init(natural[JPEG.zigzag[k]])
+            let value: Int = .init(natural[zigzag[k]])
             return (Int(value.magnitude) >> approximation, value < 0)
         }
 
@@ -346,6 +360,8 @@ extension JPEG.Data.Spectral {
 
         if k <= band.upperBound - 1 {
             coder.encode(&ac[3 * (k - 1)], 1)
+        }
+        }
         }
         }
     }
