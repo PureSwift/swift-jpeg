@@ -98,7 +98,7 @@ extension JPEG.Data {
         public private(set) var layout: JPEG.Layout<Format>
         /// One plane per component, at that component's own resolution, padded
         /// out to whole minimum coded units.
-        public private(set) var planes: [JPEG.Data.Planar<Format>.Plane]
+        public internal(set) var planes: [JPEG.Data.Planar<Format>.Plane]
         /// The metadata segments of the stream this image was decoded from, in
         /// stream order.
         public var metadata: [JPEG.Metadata]
@@ -158,15 +158,20 @@ extension JPEG.Data.Lossless {
     /// has no neighbours at all and is predicted from the midpoint of the
     /// sample range; the rest of the first row has only a left neighbour; and
     /// the first column of every later row has only the one above.
+    ///
+    /// `first` marks a row that opens a restart interval, which is treated
+    /// exactly like the top of the image: all of it, and not its first
+    /// sample alone. This once said the first sample alone, and so read the
+    /// rest of such a row with the scan's predictor, from a row above that
+    /// the encoder had not used. With the first predictor, which looks
+    /// only to the left, that made no difference, and it is the one most
+    /// files are written with.
     private static func predictor(
         _ selected: JPEG.Predictor,
         x: Int,
-        y: Int,
         first: Bool
     ) -> JPEG.Predictor? {
-        if y == 0 || first {
-            // `first` marks the row that opens a restart interval, which is
-            // treated exactly like the top of the image.
+        if first {
             return x == 0 ? nil : .horizontal
         }
         return x == 0 ? .vertical : selected
@@ -214,6 +219,17 @@ extension JPEG.Data.Lossless {
         let midpoint: Int32 =
             1 << Int32(self.layout.format.precision - scan.approximation - 1)
 
+        if Self.isRows(
+            self.layout, planes: planes, across: units.x, restartInterval: restartInterval
+        ) {
+            try self.decodeRows(
+                ecs, selected: selected, planes: planes, decoders: decoders, units: units,
+                transform: scan.approximation, midpoint: midpoint,
+                restartInterval: restartInterval
+            )
+            return
+        }
+
         var decoded: Int = 0
         for interval: [UInt8] in try JPEG.Bitstream.intervals(
             of: ecs, restartInterval: restartInterval
@@ -249,14 +265,17 @@ extension JPEG.Data.Lossless {
                             }
                             let difference: Int32 = bits.difference(category: category)
 
+                            // The neighbours are stored with the point
+                            // transform and predict without it.
                             let prediction: Int32
                             if let rule: JPEG.Predictor = Self.predictor(
-                                selected, x: x, y: y, first: decoded == start && start > 0
+                                selected, x: x,
+                                first: y == 0 || (unit.y == start / units.x && v == 0)
                             ) {
                                 prediction = rule.predict(
-                                    a: .init(self.planes[plane][x: x - 1, y: y]),
-                                    b: .init(self.planes[plane][x: x, y: y - 1]),
-                                    c: .init(self.planes[plane][x: x - 1, y: y - 1])
+                                    a: .init(self.planes[plane][x: x - 1, y: y]) >> transform,
+                                    b: .init(self.planes[plane][x: x, y: y - 1]) >> transform,
+                                    c: .init(self.planes[plane][x: x - 1, y: y - 1]) >> transform
                                 )
                             } else {
                                 prediction = midpoint
@@ -344,7 +363,8 @@ extension JPEG.Data.Lossless {
 
                         let prediction: Int32
                         if let rule: JPEG.Predictor = Self.predictor(
-                            selected, x: x, y: y, first: index == start && start > 0
+                            selected, x: x,
+                            first: y == 0 || (unit.y == start / units.x && v == 0)
                         ) {
                             prediction = rule.predict(
                                 a: .init(self.planes[plane][x: x - 1, y: y]) >> transform,
@@ -564,9 +584,29 @@ extension JPEG.Data.Lossless {
             marker: .frame(self.layout.process), body: try self.frame().serialized()
         )
 
-        let tables: JPEG.Tables = try self.tables(
-            for: scan, restartInterval: restartInterval
-        )
+        // A scan the row coder takes is counted and written by it in one
+        // walk. Any other is walked twice, a sample at a time.
+        let planes: [Int] = try self.layout.validate(scan: scan)
+        let units: (x: Int, y: Int) = planes.count > 1
+            ? Self.units(of: self.layout)
+            : self.layout.samples(plane: planes[0])
+        let tables: JPEG.Tables
+        let ecs: [UInt8]
+        if Self.isRows(
+            self.layout, planes: planes, across: units.x, restartInterval: restartInterval
+        ) {
+            (tables, ecs) = try self.codedRows(
+                scan: scan, selected: predictor, planes: planes, units: units,
+                transform: transform,
+                midpoint: 1 << Int32(self.layout.format.precision - transform - 1),
+                restartInterval: restartInterval
+            )
+        } else {
+            tables = try self.tables(for: scan, restartInterval: restartInterval)
+            ecs = try self.encode(
+                scan: scan, encoders: .init(tables), restartInterval: restartInterval
+            )
+        }
         for table: JPEG.Table.Huffman in tables.dc.values.sorted(by: { $0.target < $1.target }) {
             try stream.format(marker: .huffman, body: table.serialized())
         }
@@ -582,9 +622,6 @@ extension JPEG.Data.Lossless {
         }
 
         try stream.format(marker: .scan, body: scan.serialized(process: self.layout.process))
-        let ecs: [UInt8] = try self.encode(
-            scan: scan, encoders: .init(tables), restartInterval: restartInterval
-        )
         guard stream.write(ecs) != nil else {
             throw .encoding(.unsupportedProcess(self.layout.process))
         }
@@ -603,6 +640,30 @@ extension JPEG.Data.Lossless {
         self.init(layout: layout)
 
         let stride: Int = layout.planes.count
+        // The common case, taken apart a plane at a time where the samples
+        // lie. The general one below asks for every sample by its place.
+        if layout.planes.allSatisfy({ $0.sampling.x == 1 && $0.sampling.y == 1 }),
+           layout.scale.x == 1, layout.scale.y == 1
+        {
+            let count: Int = layout.width * layout.height
+            self.planes = layout.planes.indices.map { (plane: Int) in
+                .init(size: (x: layout.width, y: layout.height)) {
+                    (out: UnsafeMutableBufferPointer<UInt16>) in
+                    values.withUnsafeBufferPointer { (values: UnsafeBufferPointer<UInt16>) in
+                        guard
+                        let from: UnsafePointer<UInt16> = values.baseAddress,
+                        let to: UnsafeMutablePointer<UInt16> = out.baseAddress
+                        else {
+                            return
+                        }
+                        for index: Int in 0 ..< count {
+                            to[index] = from[index &* stride &+ plane]
+                        }
+                    }
+                }
+            }
+            return
+        }
         for plane: Int in layout.planes.indices {
             let sampling: JPEG.Component.Sampling = layout.planes[plane].sampling
             let size: (x: Int, y: Int) = self.planes[plane].size
