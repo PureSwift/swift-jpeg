@@ -431,6 +431,52 @@ void jpeg_accel_dequantize_idct8_bytes_avx2(const int16_t *JPEG_NONNULL levels,
     }
 }
 
+/* The fused forward transform and quantizer, from eight rows of bytes.
+ *
+ * `jpeg_accel_fdct8_quantize_avx2` with a different load: an eight-bit
+ * image keeps its samples as bytes, and widening a band of them to sixteen
+ * bits only to hand them here was a pass over the image for nothing. */
+TARGET_AVX2
+void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
+                                          ptrdiff_t stride,
+                                          const uint32_t *JPEG_NONNULL multipliers,
+                                          const uint32_t *JPEG_NONNULL addends,
+                                          int16_t *JPEG_NONNULL levels) {
+    const __m256i level = _mm256_set1_epi32(128);
+    __m256i d[8];
+    for (int i = 0; i < 8; i++) {
+        const __m128i raw =
+            _mm_loadl_epi64((const __m128i *)(samples + i * stride));
+        d[i] = _mm256_sub_epi32(_mm256_cvtepu8_epi32(raw), level);
+    }
+
+    transpose8(d);
+    fdct_pass(d, CONST_BITS - PASS_BITS, CONST_BITS - PASS_BITS, PASS_BITS);
+    transpose8(d);
+    fdct_pass(d, CONST_BITS + PASS_BITS + SCALE_BITS,
+              CONST_BITS + PASS_BITS + SCALE_BITS, -(PASS_BITS + SCALE_BITS));
+
+    for (int i = 0; i < 8; i++) {
+        const __m256i multiplier =
+            _mm256_loadu_si256((const __m256i *)(multipliers + i * 8));
+        const __m256i addend =
+            _mm256_loadu_si256((const __m256i *)(addends + i * 8));
+        const __m256i numerator =
+            _mm256_add_epi32(_mm256_abs_epi32(d[i]), addend);
+        const __m256i even =
+            _mm256_srli_epi64(_mm256_mul_epu32(numerator, multiplier), 32);
+        const __m256i odd =
+            _mm256_mul_epu32(_mm256_srli_epi64(numerator, 32),
+                             _mm256_srli_epi64(multiplier, 32));
+        const __m256i magnitude = _mm256_blend_epi32(even, odd, 0xAA);
+        const __m256i signed32 = _mm256_sign_epi32(magnitude, d[i]);
+        const __m256i packed = _mm256_permute4x64_epi64(
+            _mm256_packs_epi32(signed32, signed32), 0x08);
+        _mm_storeu_si128((__m128i *)(levels + i * 8),
+                         _mm256_castsi256_si128(packed));
+    }
+}
+
 #else
 
 uint64_t jpeg_accel_nonzero_mask_avx2(const int16_t *JPEG_NONNULL block) {
@@ -469,6 +515,14 @@ void jpeg_accel_dequantize_idct8_bytes_avx2(const int16_t *JPEG_NONNULL levels,
                                             uint8_t *JPEG_NONNULL rows,
                                             ptrdiff_t stride) {
     (void)levels; (void)factors; (void)rows; (void)stride;
+}
+
+void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
+                                          ptrdiff_t stride,
+                                          const uint32_t *JPEG_NONNULL multipliers,
+                                          const uint32_t *JPEG_NONNULL addends,
+                                          int16_t *JPEG_NONNULL levels) {
+    (void)samples; (void)stride; (void)multipliers; (void)addends; (void)levels;
 }
 
 #endif
