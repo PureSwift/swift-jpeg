@@ -440,9 +440,34 @@ extension JPEG.Data.Spectral {
         }
 
         for scan: JPEG.Header.Scan in script ?? self.progression() {
-            let tables: JPEG.Tables = try self.tables(
-                for: scan, restartInterval: restartInterval
-            )
+            // An AC scan, gathered once and written from what was gathered:
+            // see `BandEncoder.coded(ac:…)`. It gives the tables and the
+            // bytes the two calls below give, or nothing, and then they
+            // are made.
+            var band: (tables: JPEG.Tables, ecs: [UInt8])? = nil
+            if JPEG.BandEncoder.isEnabled,
+               case .ac(refining: let refining) = scan.kind(process: self.layout.process),
+               scan.components.count == 1,
+               let planes: [Int] = try? self.layout.validate(scan: scan)
+            {
+                let units: (x: Int, y: Int) = self.layout.blocks(plane: planes[0], scan: scan)
+                let pitch: Int = self.planes[planes[0]].blocks.x
+                band = try self.planes[planes[0]].withLevels {
+                    (levels: UnsafeBufferPointer<Int16>) throws(JPEG.Failure) in
+                    try JPEG.BandEncoder.coded(
+                        ac: levels, refining: refining, band: scan.band,
+                        approximation: scan.approximation, component: scan.components[0],
+                        units: units, pitch: pitch, restartInterval: restartInterval
+                    )
+                }
+            }
+
+            let tables: JPEG.Tables
+            if let band: (tables: JPEG.Tables, ecs: [UInt8]) = band {
+                tables = band.tables
+            } else {
+                tables = try self.tables(for: scan, restartInterval: restartInterval)
+            }
 
             for table: JPEG.Table.Huffman
                 in tables.dc.values.sorted(by: { $0.target < $1.target })
@@ -453,9 +478,14 @@ extension JPEG.Data.Spectral {
 
             try stream.format(marker: .scan, body: scan.serialized(process: self.layout.process))
 
-            let ecs: [UInt8] = try self.encode(
-                scan: scan, encoders: .init(tables), restartInterval: restartInterval
-            )
+            let ecs: [UInt8]
+            if let band: (tables: JPEG.Tables, ecs: [UInt8]) = band {
+                ecs = band.ecs
+            } else {
+                ecs = try self.encode(
+                    scan: scan, encoders: .init(tables), restartInterval: restartInterval
+                )
+            }
             guard stream.write(ecs) != nil else {
                 throw .encoding(.unsupportedProcess(self.layout.process))
             }
