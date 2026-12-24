@@ -359,10 +359,10 @@ func timeStages() -> [(String, Double)] {
         state ^= state >> 12; state ^= state << 25; state ^= state >> 27
         return .init(truncatingIfNeeded: (state &* 2685821657736338717) >> 56)
     }
-    // A factor of sixteen everywhere: the multiplier's halves, then the
+    // A factor of sixteen everywhere: the multiplier, the scale, the
     // addend.
-    let reciprocals: [UInt16] = .init(repeating: 0x1000, count: 64)
-        + .init(repeating: 0, count: 64) + .init(repeating: 8, count: 64)
+    let reciprocals: [UInt16] = .init(repeating: 1 << 14, count: 64)
+        + .init(repeating: 1 << 10, count: 64) + .init(repeating: 8, count: 64)
     let factors: [UInt16] = .init(repeating: 16, count: 64)
     let levels: [Int16] = (0 ..< codedBlocks * 64).map {
         $0 % 64 < 6 ? .init(truncatingIfNeeded: coefficients[$0 % coefficients.count] >> 4) : 0
