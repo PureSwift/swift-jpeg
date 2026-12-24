@@ -842,6 +842,10 @@ extension AccelerateTests {
                 if actual != expected {
                     mismatches.append("\(width)x\(height) q\(quality) r\(restartInterval)")
                 }
+                // A small file does not keep the room it was written in.
+                if actual.count < 1 << 16, actual.capacity > 2 * actual.count + 64 {
+                    mismatches.append("\(width)x\(height) keeps \(actual.capacity)")
+                }
 
                 // That it was the band encoder that wrote it.
                 var direct: [UInt8] = []
@@ -859,6 +863,55 @@ extension AccelerateTests {
         }
         #expect(mismatches.isEmpty, "\(mismatches.prefix(8))")
         #expect(taken == cases)
+    }
+
+    /// The band encoder writes into an array sized by a guess and starts
+    /// again with more room when the guess was short. Noise at the highest
+    /// quality in a tall, narrow image is several times the guess, so this
+    /// goes round more than once, and each restart interval ends in a
+    /// marker written at the edge of what was allowed for.
+    @Test("bands start again when the file outgrows its array", arguments: [0, 1, 5])
+    func bandsOutgrow(_ restartInterval: Int) throws {
+        JPEG.Accelerate.install()
+        defer { JPEG.Kernel.reset() }
+
+        var noise: Noise = .init(seed: 0x0B16)
+        for (width, height): (Int, Int) in [(8, 700), (16, 900), (40, 333)] {
+            let pixels: [UInt8] = (0 ..< width * height * 3).map { _ in
+                .init(truncatingIfNeeded: noise.next() >> 24)
+            }
+            let image: JPEG.Image = .init(
+                width: width, height: height, format: .rgb, pixels: pixels
+            )
+            for subsampling: JPEG.Subsampling in [.s444, .s420] {
+                let options: JPEG.EncodeOptions = .init(
+                    quality: 100, subsampling: subsampling, restartInterval: restartInterval
+                )
+                let expected: [UInt8] = try Self.encoded(image, options, bands: false)
+                let actual: [UInt8] = try Self.encoded(image, options, bands: true)
+                #expect(actual == expected, "\(width)x\(height) \(subsampling)")
+                // More than the first guess allowed for, or this was no test.
+                if subsampling == .s444 {
+                    #expect(expected.count > width * height * 3 / 2)
+                }
+
+                var direct: [UInt8] = []
+                let wrote: Bool = try pixels.withUnsafeBufferPointer {
+                    try JPEG.BandEncoder.encode(
+                        pixels: $0.baseAddress!, width: width, height: height,
+                        stride: width * 3, format: .rgb, metadata: [],
+                        options: options, stream: &direct
+                    )
+                }
+                #expect(wrote && direct == expected)
+
+                // Onto bytes already there, which is an append and not
+                // the handing over of an array.
+                var appended: [UInt8] = [1, 2, 3]
+                appended.write(expected)
+                #expect(appended == [1, 2, 3] + expected)
+            }
+        }
     }
 
     /// What the band encoder is not for it must leave alone: decline, and
