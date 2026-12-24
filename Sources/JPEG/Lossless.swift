@@ -102,10 +102,32 @@ extension JPEG.Data {
         /// The metadata segments of the stream this image was decoded from, in
         /// stream order.
         public var metadata: [JPEG.Metadata]
+        /// The samples of every component, a pixel after a pixel, when the
+        /// image was decoded that way and still is what was decoded.
+        ///
+        /// A scan of rows is decoded into samples in this order, which is
+        /// the order `rectangular()` gives them out in, and between the two
+        /// they were taken apart into planes and put together again. They
+        /// are still taken apart, since the planes are what the image is,
+        /// but what they were taken from is kept for `rectangular()` to
+        /// give out as it is.
+        ///
+        /// Nil for an image with a component of fewer samples than another,
+        /// and from the moment anything writes to a plane.
+        var whole: [UInt16]?
+        /// Whether the image has no planes yet, for `pixels(stream:)`, which
+        /// wants only `whole` and can often have it without them.
+        ///
+        /// Never true of an image anything outside this type can see: the
+        /// planes are made, from `whole` if there is one, before anything
+        /// is done that needs them.
+        var hollow: Bool
 
         init(layout: JPEG.Layout<Format>) {
             self.layout = layout
             self.metadata = []
+            self.whole = nil
+            self.hollow = false
             // A lossless minimum coded unit is `scale` *samples*, not `scale`
             // blocks of 64 — there are no blocks. Everything about the geometry
             // follows from that one difference.
@@ -116,6 +138,40 @@ extension JPEG.Data {
         }
 
         /// The number of minimum coded units spanning the image.
+        /// An image with no planes: see `hollow`.
+        init(hollow layout: JPEG.Layout<Format>) {
+            self.layout = layout
+            self.metadata = []
+            self.whole = nil
+            self.hollow = true
+            self.planes = []
+        }
+
+        /// Makes the planes of an image that has none, from `whole` if
+        /// there is one and of zeros if not.
+        mutating func materialize() {
+            guard self.hollow else {
+                return
+            }
+            self.hollow = false
+            let units: (x: Int, y: Int) = Lossless.units(of: self.layout)
+            let count: Int = self.layout.planes.count
+            let whole: [UInt16]? = self.whole
+            self.planes = self.layout.planes.indices.map { (plane: Int) in
+                let sampling: JPEG.Component.Sampling = self.layout.planes[plane].sampling
+                let size: (x: Int, y: Int) = (x: units.x * sampling.x, y: units.y * sampling.y)
+                guard let whole: [UInt16] = whole, whole.count == size.x * size.y * count else {
+                    return .init(size: size)
+                }
+                return .init(size: size) {
+                    (out: UnsafeMutableBufferPointer<UInt16>) in
+                    for index: Int in 0 ..< size.x * size.y {
+                        out[index] = whole[index * count + plane]
+                    }
+                }
+            }
+        }
+
         static func units(of layout: JPEG.Layout<Format>) -> (x: Int, y: Int) {
             (
                 x: (layout.width + layout.scale.x - 1) / layout.scale.x,
@@ -131,6 +187,7 @@ extension JPEG.Data.Lossless {
             yield self.planes[plane]
         }
         _modify {
+            self.whole = nil
             yield &self.planes[plane]
         }
     }
@@ -146,7 +203,25 @@ extension JPEG.Data.Lossless {
 
     /// Decodes to interleaved full-resolution samples.
     public func rectangular() -> JPEG.Data.Rectangular<Format> {
-        self.planar().interleaved()
+        if let whole: [UInt16] = self.whole,
+           whole.count == self.layout.width * self.layout.height * self.layout.planes.count
+        {
+            return .init(
+                width: self.layout.width,
+                height: self.layout.height,
+                layout: self.layout,
+                values: whole,
+                metadata: self.metadata
+            )
+        }
+        // Without planes and without the samples kept whole, which is a
+        // file with no scan in it: the planes are made, of zeros.
+        guard !self.hollow else {
+            var made: Self = self
+            made.materialize()
+            return made.planar().interleaved()
+        }
+        return self.planar().interleaved()
     }
 }
 
@@ -219,9 +294,17 @@ extension JPEG.Data.Lossless {
         let midpoint: Int32 =
             1 << Int32(self.layout.format.precision - scan.approximation - 1)
 
-        if Self.isRows(
+        let rows: Bool = Self.isRows(
             self.layout, planes: planes, across: units.x, restartInterval: restartInterval
-        ) {
+        )
+        // An image with no planes stays without them through one scan of
+        // every component, decoded by rows. Anything else writes to them.
+        if self.hollow,
+           !(rows && Self.isWhole(self.layout, planes: planes, units: units))
+        {
+            self.materialize()
+        }
+        if rows {
             try self.decodeRows(
                 ecs, selected: selected, planes: planes, decoders: decoders, units: units,
                 transform: scan.approximation, midpoint: midpoint,
@@ -439,6 +522,41 @@ extension JPEG.Data.Lossless {
     public static func decompress<Source>(
         stream: inout Source
     ) throws(JPEG.Failure) -> Self where Source: JPEG.Bytestream.Source {
+        var image: Self = try self.decompress(stream: &stream, hollow: false)
+        image.materialize()
+        return image
+    }
+
+    /// Decodes a lossless image to its pixels: what
+    /// `decompress(stream:)` followed by `rectangular()` gives.
+    ///
+    /// A file of one scan, with a sample of every component for every
+    /// pixel, is decoded a pixel after a pixel, and that is what is
+    /// returned. The planes `decompress(stream:)` would take those samples
+    /// apart into, for `rectangular()` to put together again, are not
+    /// made. Any other file is decoded as `decompress(stream:)` decodes
+    /// it.
+    public static func pixels<Source>(
+        stream: inout Source
+    ) throws(JPEG.Failure) -> JPEG.Data.Rectangular<Format>
+    where Source: JPEG.Bytestream.Source {
+        try self.decompress(stream: &stream, hollow: true).rectangular()
+    }
+
+    /// Decodes a lossless image to its pixels, from bytes in memory.
+    public static func pixels(
+        _ bytes: [UInt8]
+    ) throws(JPEG.Failure) -> JPEG.Data.Rectangular<Format> {
+        var stream: JPEG.Bytestream.Cursor = .init(bytes)
+        return try self.pixels(stream: &stream)
+    }
+
+    /// The driver behind both: the image, without planes until something
+    /// needs them if `hollow`.
+    static func decompress<Source>(
+        stream: inout Source,
+        hollow: Bool
+    ) throws(JPEG.Failure) -> Self where Source: JPEG.Bytestream.Source {
         try stream.start()
 
         var tables: JPEG.Tables = .init()
@@ -470,7 +588,9 @@ extension JPEG.Data.Lossless {
                     throw .decoding(.duplicateFrameHeader)
                 }
                 let frame: JPEG.Header.Frame = try .parse(data, process: process)
-                image = .init(layout: try .init(frame: frame))
+                image = hollow
+                    ? .init(hollow: try .init(frame: frame))
+                    : .init(layout: try .init(frame: frame))
 
             case .huffman:
                 for table: JPEG.Table.Huffman in try JPEG.Table.Huffman.parse(data) {
@@ -489,6 +609,10 @@ extension JPEG.Data.Lossless {
                 )
                 let (ecs, next): ([UInt8], (JPEG.Marker, [UInt8])) =
                     try stream.segment(prefix: true)
+                // One owner while it is written to. With the image held
+                // here as well, every plane was copied before the first
+                // sample of the scan was stored in it.
+                image = nil
                 try decoding.decode(
                     ecs, scan: scan, tables: tables, restartInterval: restartInterval
                 )
