@@ -54,6 +54,13 @@ else
     exit 0
 fi
 
+# What ran them. A ratio depends on the processor more than a time does:
+# the two libraries lean on different instructions, and a runner is whatever
+# machine the pool handed out.
+if [ -r /proc/cpuinfo ]; then
+    echo "processor      $(sed -n 's/^model name[^:]*: *//p; s/^CPU part[^:]*: */part /p' /proc/cpuinfo | head -1)"
+fi
+
 # Three rounds, the two libraries taking turns, and each case keeps its best
 # time. One round is already a minimum of twenty runs, but twenty runs take a
 # third of a second, and a neighbour on a shared machine can be busy for
