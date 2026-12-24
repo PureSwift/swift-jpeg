@@ -38,9 +38,9 @@ extension JPEG {
 
         /// How many components: one or three.
         private let components: Int
-        /// The sampling of the luma component: 1 by 1, or 2 by 2 with the
-        /// chroma at 1 by 1.
-        private let luma: Int
+        /// The sampling of the luma component: 1 by 1, or with the chroma
+        /// at 1 by 1 and so halved, 2 by 1 or 2 by 2.
+        private let luma: (x: Int, y: Int)
         private let mcus: (x: Int, y: Int)
         /// Where the entropy coded data lies in the file.
         private let ecs: Range<Int>
@@ -188,20 +188,21 @@ extension JPEG.BandDecoder {
         }
 
         let unit: JPEG.Component.Sampling = .init(x: 1, y: 1)
-        let luma: Int
+        let luma: (x: Int, y: Int)
         switch layout.planes.count {
         case 1:
             guard layout.planes[0].sampling == unit else {
                 return nil
             }
-            luma = 1
+            luma = (1, 1)
         case 3:
             guard layout.planes[1].sampling == unit, layout.planes[2].sampling == unit else {
                 return nil
             }
             switch layout.planes[0].sampling {
-            case unit:              luma = 1
-            case .init(x: 2, y: 2): luma = 2
+            case unit:              luma = (1, 1)
+            case .init(x: 2, y: 1): luma = (2, 1)
+            case .init(x: 2, y: 2): luma = (2, 2)
             default:                return nil
             }
         default:
@@ -228,7 +229,7 @@ extension JPEG.BandDecoder {
                 extents.append(.init(
                     first: count,
                     pitch: blocks.x,
-                    sampling: plane == 0 ? luma : 1,
+                    sampling: plane == 0 ? luma : (1, 1),
                     alone: layout.blocks(plane: plane, scan: single)
                 ))
                 count += blocks.x * blocks.y
@@ -495,7 +496,7 @@ extension JPEG.BandDecoder {
 
         let width: Int = self.width
         let height: Int = self.height
-        let luma: Int = self.luma
+        let luma: (x: Int, y: Int) = self.luma
         let mcus: (x: Int, y: Int) = self.mcus
         let color: Bool = self.components == 3
         // Chroma is decoded for its bits either way, and transformed only
@@ -505,18 +506,19 @@ extension JPEG.BandDecoder {
         // The bands. Luma holds a row of MCUs. Each chroma band holds one
         // more row than that, above: the last row of the band before, which
         // the first rows of this one are blended with.
-        let lumaPitch: Int = mcus.x * 8 * luma
-        let lumaRows: Int = 8 * luma
+        let lumaPitch: Int = mcus.x * 8 * luma.x
+        let lumaRows: Int = 8 * luma.y
         let chromaPitch: Int = mcus.x * 8
         let lumaBytes: Int = lumaPitch * lumaRows
         let chromaBytes: Int = chroma ? chromaPitch * 9 : 0
-        // With the chroma halved, a row of pixels needs the row of chroma
-        // below it, which for the last row of a band is in the next. That
-        // row of luma waits here until it arrives.
-        let heldBytes: Int = chroma && luma == 2 ? lumaPitch : 0
+        // With the chroma halved down as well as across, a row of pixels
+        // needs the row of chroma below it, which for the last row of a
+        // band is in the next. That row of luma waits here until it
+        // arrives.
+        let heldBytes: Int = chroma && luma.y == 2 ? lumaPitch : 0
         // Two rows of chroma at full width, and a row of packed RGB for the
         // pixel layouts that are not that.
-        let raisedBytes: Int = chroma && luma == 2 ? width : 0
+        let raisedBytes: Int = chroma && luma.x == 2 ? width : 0
         let scratchBytes: Int = !format.isGray && !format.isPackedRGB ? 3 * width : 0
         let total: Int = lumaBytes + 2 * chromaBytes + heldBytes + 2 * raisedBytes + scratchBytes
 
@@ -655,20 +657,20 @@ extension JPEG.BandDecoder {
                     {
                         // A block whose mask is empty has nothing but its DC
                         // term, which is all `reconstruct` asks about.
-                        let across: Int = mcus.x * luma
-                        for v: Int in 0 ..< luma {
-                            for h: Int in 0 ..< luma {
-                                let at: Int = (row * luma + v) * across + column * luma + h
+                        let across: Int = mcus.x * luma.x
+                        for v: Int in 0 ..< luma.y {
+                            for h: Int in 0 ..< luma.x {
+                                let at: Int = (row * luma.y + v) * across + column * luma.x + h
                                 Self.reconstruct(
                                     stored.levels + 64 * at,
                                     last: stored.masks[at] == 0 ? 0 : 1, factors: factors,
-                                    into: lumaBand + (v * 8 * lumaPitch + (column * luma + h) * 8),
+                                    into: lumaBand + (v * 8 * lumaPitch + (column * luma.x + h) * 8),
                                     stride: lumaPitch, kernel: inverse
                                 )
                             }
                         }
                         if chroma {
-                            let cb: Int = across * mcus.y * luma + row * mcus.x + column
+                            let cb: Int = across * mcus.y * luma.y + row * mcus.x + column
                             let cr: Int = cb + units
                             Self.reconstruct(
                                 stored.levels + 64 * cb,
@@ -706,8 +708,8 @@ extension JPEG.BandDecoder {
                             : units
                     }
 
-                    for v: Int in 0 ..< luma {
-                        for h: Int in 0 ..< luma {
+                    for v: Int in 0 ..< luma.y {
+                        for h: Int in 0 ..< luma.x {
                             for i: Int in 0 ..< 16 {
                                 cleared[i] = 0
                             }
@@ -718,7 +720,7 @@ extension JPEG.BandDecoder {
                             )
                             Self.reconstruct(
                                 levels, last: last, factors: factors,
-                                into: lumaBand + (v * 8 * lumaPitch + (column * luma + h) * 8),
+                                into: lumaBand + (v * 8 * lumaPitch + (column * luma.x + h) * 8),
                                 stride: lumaPitch, kernel: inverse
                             )
                         }
@@ -760,7 +762,7 @@ extension JPEG.BandDecoder {
 
                 // The band is whole: write the rows of pixels it settles.
                 let top: Int = row * lumaRows
-                guard luma == 2 else {
+                guard luma.x == 2 else {
                     for j: Int in 0 ..< 8 where top + j < height {
                         emit(
                             top + j,
@@ -768,6 +770,19 @@ extension JPEG.BandDecoder {
                             cbBand + (j + 1) * chromaPitch,
                             crBand + (j + 1) * chromaPitch
                         )
+                    }
+                    continue
+                }
+                guard luma.y == 2 else {
+                    // Halved across and not down: each row of pixels has
+                    // a row of chroma of its own, which is raised to full
+                    // width. Blending a row with itself by the weights of
+                    // the other case, which sum to four, is that row four
+                    // times over, and the sixteenths the columns are then
+                    // weighed in are the quarters `Planar.fill` weighs
+                    // them in with nothing to blend down.
+                    for j: Int in 0 ..< 8 where top + j < height {
+                        emit(top + j, lumaBand + j * lumaPitch, above: j + 1, below: j + 1, v: (3, 1))
                     }
                     continue
                 }
@@ -810,7 +825,7 @@ extension JPEG.BandDecoder {
 
             // The last row of the last band has no chroma below it but its
             // own, repeated.
-            if chroma, luma == 2, mcus.y * 16 - 1 < height {
+            if chroma, luma.y == 2, mcus.y * 16 - 1 < height {
                 emit(mcus.y * 16 - 1, held, above: 0, below: 0, v: (3, 1))
             }
         }
