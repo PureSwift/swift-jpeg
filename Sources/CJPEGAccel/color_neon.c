@@ -393,32 +393,29 @@ static inline void forward_bytes8(uint8x8_t r8, uint8x8_t g8, uint8x8_t b8,
     vst1_u8(y, vqmovn_u16(vcombine_u16(vrshrn_n_u32(lumaLow, 16),
                                        vrshrn_n_u32(lumaHigh, 16))));
 
-    const int16x8_t rs = vreinterpretq_s16_u16(r);
-    const int16x8_t gs = vreinterpretq_s16_u16(g);
-    const int16x8_t bs = vreinterpretq_s16_u16(b);
-    const int16x8_t bias = vdupq_n_s16(128);
+    /* The chroma in unsigned arithmetic. The 128 a difference is carried
+     * about, and the half that rounds it, start the sum, which then never
+     * goes below zero: the two subtractions take at most 255 * 32768 from
+     * a start of 257 * 32768. So the products are taken away as they
+     * come, and one plain narrowing shift is the rounding. The top of the
+     * range is 256, which the saturating narrow brings to 255. */
+    const uint32x4_t start = vdupq_n_u32((128u << 16) + 32768u);
 
-    int32x4_t cbLow = vmull_n_s16(vget_low_s16(rs), -11059);
-    cbLow = vmlal_n_s16(cbLow, vget_low_s16(gs), -21709);
-    cbLow = vaddq_s32(cbLow, vshll_n_s16(vget_low_s16(bs), 15));
-    int32x4_t cbHigh = vmull_high_n_s16(rs, -11059);
-    cbHigh = vmlal_high_n_s16(cbHigh, gs, -21709);
-    cbHigh = vaddq_s32(cbHigh, vshll_high_n_s16(bs, 15));
-    vst1_u8(cb, vqmovun_s16(vaddq_s16(
-                    vcombine_s16(vrshrn_n_s32(cbLow, 16),
-                                 vrshrn_n_s32(cbHigh, 16)),
-                    bias)));
+    uint32x4_t cbLow = vmlsl_n_u16(start, vget_low_u16(r), 11059);
+    cbLow = vmlsl_n_u16(cbLow, vget_low_u16(g), 21709);
+    cbLow = vmlal_n_u16(cbLow, vget_low_u16(b), 32768);
+    uint32x4_t cbHigh = vmlsl_high_n_u16(start, r, 11059);
+    cbHigh = vmlsl_high_n_u16(cbHigh, g, 21709);
+    cbHigh = vmlal_high_n_u16(cbHigh, b, 32768);
+    vst1_u8(cb, vqmovn_u16(vshrn_high_n_u32(vshrn_n_u32(cbLow, 16), cbHigh, 16)));
 
-    int32x4_t crLow = vmull_n_s16(vget_low_s16(gs), -27439);
-    crLow = vmlal_n_s16(crLow, vget_low_s16(bs), -5329);
-    crLow = vaddq_s32(crLow, vshll_n_s16(vget_low_s16(rs), 15));
-    int32x4_t crHigh = vmull_high_n_s16(gs, -27439);
-    crHigh = vmlal_high_n_s16(crHigh, bs, -5329);
-    crHigh = vaddq_s32(crHigh, vshll_high_n_s16(rs, 15));
-    vst1_u8(cr, vqmovun_s16(vaddq_s16(
-                    vcombine_s16(vrshrn_n_s32(crLow, 16),
-                                 vrshrn_n_s32(crHigh, 16)),
-                    bias)));
+    uint32x4_t crLow = vmlsl_n_u16(start, vget_low_u16(g), 27439);
+    crLow = vmlsl_n_u16(crLow, vget_low_u16(b), 5329);
+    crLow = vmlal_n_u16(crLow, vget_low_u16(r), 32768);
+    uint32x4_t crHigh = vmlsl_high_n_u16(start, g, 27439);
+    crHigh = vmlsl_high_n_u16(crHigh, b, 5329);
+    crHigh = vmlal_high_n_u16(crHigh, r, 32768);
+    vst1_u8(cr, vqmovn_u16(vshrn_high_n_u32(vshrn_n_u32(crLow, 16), crHigh, 16)));
 }
 
 #endif
