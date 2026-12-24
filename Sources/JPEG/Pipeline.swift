@@ -1457,8 +1457,11 @@ extension JPEG.BandEncoder {
                 format: format, metadata: metadata, options: options, stream: &stream
             )
         }
-        guard !options.optimizeHuffman else {
-            return false
+        if options.optimizeHuffman {
+            return try Self.encode(
+                optimized: pixels, width: width, height: height, stride: stride,
+                format: format, metadata: metadata, options: options, stream: &stream
+            )
         }
         let luma: (x: Int, y: Int)
         switch options.subsampling {
