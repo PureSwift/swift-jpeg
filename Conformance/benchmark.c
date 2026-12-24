@@ -65,7 +65,7 @@ static void picture(unsigned char *rgb) {
 }
 
 static int measure(const char *label, const char *name, int subsampling,
-                   const unsigned char *rgb, unsigned char *out) {
+                   int flags, const unsigned char *rgb, unsigned char *out) {
     tjhandle compressor = tjInitCompress();
     tjhandle decompressor = tjInitDecompress();
     if (!compressor || !decompressor) {
@@ -80,7 +80,7 @@ static int measure(const char *label, const char *name, int subsampling,
     for (int i = 0; i < REPS; ++i) {
         const double start = now();
         if (tjCompress2(compressor, rgb, SIDE, 0, SIDE, TJPF_RGB, &jpeg, &size,
-                        subsampling, 85, 0) != 0) {
+                        subsampling, 85, flags) != 0) {
             fprintf(stderr, "%s: compress: %s\n", label, tjGetErrorStr());
             return 1;
         }
@@ -116,7 +116,7 @@ static int measure(const char *label, const char *name, int subsampling,
     }
 
     const double megapixels = (double)SIDE * SIDE / 1e6;
-    printf("%-14s %-6s decode %.4f s %7.2f Mpixel/s   encode %.4f s %7.2f Mpixel/s"
+    printf("%-14s %-10s decode %.4f s %7.2f Mpixel/s   encode %.4f s %7.2f Mpixel/s"
            "   %lu bytes\n",
            label, name, decode, megapixels / decode, encode, megapixels / encode,
            size);
@@ -138,8 +138,16 @@ int main(int argc, char **argv) {
     picture(rgb);
 
     int status = 0;
-    status |= measure(label, "4:2:0", TJSAMP_420, rgb, out);
-    status |= measure(label, "4:4:4", TJSAMP_444, rgb, out);
+    status |= measure(label, "4:2:0", TJSAMP_420, 0, rgb, out);
+    status |= measure(label, "4:4:4", TJSAMP_444, 0, rgb, out);
+
+    /* Progressive, which is as far from the common case as the 2.x API
+     * reaches: arithmetic coding, twelve-bit samples and lossless files can
+     * only be asked for through the 3.x API, which a libturbojpeg.so.0 from
+     * a distribution does not have. The flag is given to the compressor
+     * alone; a decompressor finds out from the file. */
+    status |= measure(label, "4:2:0-prog", TJSAMP_420, TJFLAG_PROGRESSIVE, rgb, out);
+    status |= measure(label, "4:4:4-prog", TJSAMP_444, TJFLAG_PROGRESSIVE, rgb, out);
 
     free(rgb);
     free(out);
