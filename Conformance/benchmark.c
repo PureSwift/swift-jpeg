@@ -65,7 +65,9 @@ static void picture(unsigned char *rgb) {
 }
 
 static int measure(const char *label, const char *name, int subsampling,
-                   int flags, const unsigned char *rgb, unsigned char *out) {
+                   int flags, int format, const unsigned char *pixels,
+                   unsigned char *out) {
+    const long samples = (long)tjPixelSize[format] * SIDE * SIDE;
     tjhandle compressor = tjInitCompress();
     tjhandle decompressor = tjInitDecompress();
     if (!compressor || !decompressor) {
@@ -79,7 +81,7 @@ static int measure(const char *label, const char *name, int subsampling,
 
     for (int i = 0; i < REPS; ++i) {
         const double start = now();
-        if (tjCompress2(compressor, rgb, SIDE, 0, SIDE, TJPF_RGB, &jpeg, &size,
+        if (tjCompress2(compressor, pixels, SIDE, 0, SIDE, format, &jpeg, &size,
                         subsampling, 85, flags) != 0) {
             fprintf(stderr, "%s: compress: %s\n", label, tjGetErrorStr());
             return 1;
@@ -95,7 +97,7 @@ static int measure(const char *label, const char *name, int subsampling,
                                 &sampling, &colorspace) != 0 ||
             width != SIDE || height != SIDE ||
             tjDecompress2(decompressor, jpeg, size, out, SIDE, 0, SIDE,
-                          TJPF_RGB, 0) != 0) {
+                          format, 0) != 0) {
             fprintf(stderr, "%s: decompress: %s\n", label, tjGetErrorStr());
             return 1;
         }
@@ -106,10 +108,10 @@ static int measure(const char *label, const char *name, int subsampling,
     /* A decode that returned without writing the picture would be very fast.
      * The round trip has to resemble what went in. */
     long error = 0;
-    for (long i = 0; i < 3L * SIDE * SIDE; ++i) {
-        error += labs((long)out[i] - (long)rgb[i]);
+    for (long i = 0; i < samples; ++i) {
+        error += labs((long)out[i] - (long)pixels[i]);
     }
-    const double mean = (double)error / (3.0 * SIDE * SIDE);
+    const double mean = (double)error / (double)samples;
     if (mean > 8.0) {
         fprintf(stderr, "%s: round trip is off by %.2f a sample\n", label, mean);
         return 1;
@@ -132,24 +134,44 @@ int main(int argc, char **argv) {
 
     unsigned char *rgb = malloc(3 * SIDE * SIDE);
     unsigned char *out = malloc(3 * SIDE * SIDE);
-    if (!rgb || !out) {
+    unsigned char *gray = malloc(SIDE * SIDE);
+    if (!rgb || !out || !gray) {
         return 1;
     }
     picture(rgb);
 
+    /* The same picture with its colour taken out, for the cases that are
+     * given one sample a pixel and asked for one back. */
+    for (long i = 0; i < (long)SIDE * SIDE; ++i) {
+        const unsigned char *p = rgb + 3 * i;
+        gray[i] = (unsigned char)((299 * p[0] + 587 * p[1] + 114 * p[2] + 500) / 1000);
+    }
+
     int status = 0;
-    status |= measure(label, "4:2:0", TJSAMP_420, 0, rgb, out);
-    status |= measure(label, "4:4:4", TJSAMP_444, 0, rgb, out);
+    status |= measure(label, "4:2:0", TJSAMP_420, 0, TJPF_RGB, rgb, out);
+    status |= measure(label, "4:4:4", TJSAMP_444, 0, TJPF_RGB, rgb, out);
+
+    /* The samplings a camera or a scanner writes that are not those two:
+     * chroma halved across and not down, and no chroma at all. */
+    status |= measure(label, "4:2:2", TJSAMP_422, 0, TJPF_RGB, rgb, out);
+    status |= measure(label, "gray", TJSAMP_GRAY, 0, TJPF_GRAY, gray, out);
 
     /* Progressive, which is as far from the common case as the 2.x API
      * reaches: arithmetic coding, twelve-bit samples and lossless files can
      * only be asked for through the 3.x API, which a libturbojpeg.so.0 from
      * a distribution does not have. The flag is given to the compressor
      * alone; a decompressor finds out from the file. */
-    status |= measure(label, "4:2:0-prog", TJSAMP_420, TJFLAG_PROGRESSIVE, rgb, out);
-    status |= measure(label, "4:4:4-prog", TJSAMP_444, TJFLAG_PROGRESSIVE, rgb, out);
+    status |= measure(label, "4:2:0-prog", TJSAMP_420, TJFLAG_PROGRESSIVE,
+                      TJPF_RGB, rgb, out);
+    status |= measure(label, "4:4:4-prog", TJSAMP_444, TJFLAG_PROGRESSIVE,
+                      TJPF_RGB, rgb, out);
+    status |= measure(label, "4:2:2-prog", TJSAMP_422, TJFLAG_PROGRESSIVE,
+                      TJPF_RGB, rgb, out);
+    status |= measure(label, "gray-prog", TJSAMP_GRAY, TJFLAG_PROGRESSIVE,
+                      TJPF_GRAY, gray, out);
 
     free(rgb);
     free(out);
+    free(gray);
     return status;
 }
