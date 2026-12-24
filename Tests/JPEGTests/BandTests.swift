@@ -553,6 +553,113 @@ extension AccelerateTests {
         #expect(JPEG.BandDecoder(whole) == nil)
     }
 
+    // MARK: a file read where it lies
+
+    /// Decodes a file held as memory, through the entry point that takes
+    /// it that way.
+    private static func lying(_ bytes: [UInt8], width: Int, height: Int) -> String {
+        var pixels: [UInt8] = .init(repeating: 0, count: width * height * 3)
+        do {
+            try bytes.withUnsafeBufferPointer { bytes in
+                try pixels.withUnsafeMutableBufferPointer {
+                    _ = try JPEG.decode(
+                        bytes, as: .rgb, rows: $0.baseAddress!, stride: width * 3
+                    )
+                }
+            }
+            return "pixels \(pixels.hashValue)"
+        } catch {
+            return "error \(error)"
+        }
+    }
+
+    private static func standing(_ bytes: [UInt8], width: Int, height: Int) -> String {
+        var pixels: [UInt8] = .init(repeating: 0, count: width * height * 3)
+        do {
+            try pixels.withUnsafeMutableBufferPointer {
+                _ = try JPEG.decode(bytes, as: .rgb, rows: $0.baseAddress!, stride: width * 3)
+            }
+            return "pixels \(pixels.hashValue)"
+        } catch {
+            return "error \(error)"
+        }
+    }
+
+    /// Where the headers end is where the first scan's data begins, and a
+    /// file read from memory decodes to what it does from an array —
+    /// whole, damaged, or with headers the plain walk will not follow.
+    @Test(
+        "a file read where it lies decodes the same",
+        arguments: [JPEG.Subsampling.s444, .s420, .s422, .gray], [0, 3]
+    )
+    func bandsReadInPlace(_ subsampling: JPEG.Subsampling, _ restartInterval: Int) throws {
+        let (width, height): (Int, Int) = (70, 52)
+        let bytes: [UInt8] = try Self.file(
+            width: width, height: height, subsampling: subsampling,
+            restartInterval: restartInterval
+        )
+        var start: Int = 0
+        for i: Int in 0 ..< bytes.count - 1 where bytes[i] == 0xFF && bytes[i + 1] == 0xDA {
+            start = i + 2 + (Int(bytes[i + 2]) << 8 | Int(bytes[i + 3]))
+        }
+        try #require(start > 0)
+        #expect(bytes.withUnsafeBufferPointer { JPEG.headerLength(of: $0) } == start)
+
+        // What the walk must not vouch for.
+        let unwalkable: [[UInt8]] = [
+            [],
+            [0xFF, 0xD8],
+            [0xFF, 0xD8, 0xFF, 0xD9],
+            .init(bytes[..<(start - 1)]),
+            .init(bytes[..<20]),
+            [0x00] + bytes,
+            // A fill byte before the second marker, which is legal.
+            .init(bytes[..<2]) + [0xFF] + bytes[2...],
+            // A length that runs off the end.
+            .init(bytes[..<4]) + [0xFF, 0xFF] + bytes[6...],
+            // A fill byte that, taken for a marker, has a length after it
+            // that leads straight back onto the real segments.
+            [0xFF, 0xD8, 0xFF, 0xFF, 0x00, 0x04, 0x00, 0x00] + bytes[2...],
+        ]
+        for file: [UInt8] in unwalkable {
+            #expect(file.withUnsafeBufferPointer { JPEG.headerLength(of: $0) } == nil)
+        }
+
+        // The file, the file with a legal fill byte, and the file damaged.
+        var variants: [[UInt8]] = [bytes, .init(bytes[..<2]) + [0xFF] + bytes[2...]]
+        var noise: Noise = .init(seed: 0x1A1D ^ UInt64(bytes.count))
+        for _: Int in 0 ..< 40 {
+            var changed: [UInt8] = bytes
+            changed[.init(noise.next() >> 20) % bytes.count] =
+                .init(truncatingIfNeeded: noise.next() >> 24)
+            variants.append(changed)
+        }
+        for cut: Int in [1, 2, 9, bytes.count / 2, bytes.count - start, bytes.count - 30] {
+            variants.append(.init(bytes[..<(bytes.count - cut)]))
+        }
+
+        var read: Int = 0
+        for (index, variant): (Int, [UInt8]) in variants.enumerated() {
+            let expected: String = Self.standing(variant, width: width, height: height)
+            let actual: String = Self.lying(variant, width: width, height: height)
+            #expect(actual == expected, "variant \(index)")
+            // Read in place whenever an array of it would be read by bands.
+            let inPlace: Bool = variant.withUnsafeBufferPointer { JPEG.BandDecoder($0) != nil }
+            let walked: Bool = variant.withUnsafeBufferPointer {
+                JPEG.headerLength(of: $0) != nil
+            }
+            if walked {
+                #expect(inPlace == (JPEG.BandDecoder(variant) != nil), "variant \(index)")
+            } else {
+                #expect(!inPlace)
+            }
+            read += inPlace ? 1 : 0
+        }
+        if subsampling != .s422 {
+            #expect(read > variants.count / 2)
+        }
+    }
+
     // MARK: encoding
 
     /// The three byte kernels of the encoder as the portable engine defines
