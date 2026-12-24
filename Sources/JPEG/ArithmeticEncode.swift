@@ -222,10 +222,13 @@ extension JPEG.Data.Spectral {
         JPEG.zigzag.withUnsafeBufferPointer { (order: UnsafeBufferPointer<Int>) in
         let zigzag: UnsafePointer<Int> = order.baseAddress!
         let natural: UnsafePointer<Int16> = natural.baseAddress!
+        // The coder's interval, as this loop's own for as long as it runs:
+        // see `JPEG.Arithmetic.Encoder.Registers`.
+        var coding: JPEG.Arithmetic.Encoder.Registers = coder.registers
         @inline(__always)
         func level(_ k: Int) -> (magnitude: Int, negative: Bool) {
             let value: Int = .init(natural[zigzag[k]])
-            return (Int(value.magnitude) >> shift, value < 0)
+            return (Int(value.magnitude) &>> shift, value < 0)
         }
 
         let start: Int = Swift.max(first, 1)
@@ -237,29 +240,29 @@ extension JPEG.Data.Spectral {
         var k: Int = start
         while k <= last {
             var index: Int = 3 * (k - 1)
-            coder.encode(&ac[index], 0)
+            coding.encode(&ac[index], 0, into: &coder)
 
             while level(k).magnitude == 0 {
-                coder.encode(&ac[index + 1], 0)
+                coding.encode(&ac[index + 1], 0, into: &coder)
                 index += 3
                 k += 1
             }
-            coder.encode(&ac[index + 1], 1)
+            coding.encode(&ac[index + 1], 1, into: &coder)
 
             let coded: (magnitude: Int, negative: Bool) = level(k)
             var value: Int = coded.magnitude
-            coder.encode(&statistics.fixed, coded.negative ? 1 : 0)
+            coding.encode(&statistics.fixed, coded.negative ? 1 : 0, into: &coder)
             index += 2
 
             var magnitude: Int = 0
             value -= 1
             if value != 0 {
-                coder.encode(&ac[index], 1)
+                coding.encode(&ac[index], 1, into: &coder)
                 magnitude = 1
                 var remaining: Int = value
                 remaining >>= 1
                 if remaining != 0 {
-                    coder.encode(&ac[index], 1)
+                    coding.encode(&ac[index], 1, into: &coder)
                     magnitude <<= 1
                     index = k <= acConditioning.kx ? 189 : 217
                     while true {
@@ -267,13 +270,13 @@ extension JPEG.Data.Spectral {
                         guard remaining != 0 else {
                             break
                         }
-                        coder.encode(&ac[index], 1)
+                        coding.encode(&ac[index], 1, into: &coder)
                         magnitude <<= 1
                         index += 1
                     }
                 }
             }
-            coder.encode(&ac[index], 0)
+            coding.encode(&ac[index], 0, into: &coder)
 
             index += 14
             var bit: Int = magnitude
@@ -282,14 +285,15 @@ extension JPEG.Data.Spectral {
                 guard bit != 0 else {
                     break
                 }
-                coder.encode(&ac[index], bit & value != 0 ? 1 : 0)
+                coding.encode(&ac[index], bit & value != 0 ? 1 : 0, into: &coder)
             }
             k += 1
         }
 
         if k <= end {
-            coder.encode(&ac[3 * (k - 1)], 1)
+            coding.encode(&ac[3 * (k - 1)], 1, into: &coder)
         }
+        coder.registers = coding
         }
         }
         }
@@ -323,10 +327,11 @@ extension JPEG.Data.Spectral {
         let zigzag: UnsafePointer<Int> = order.baseAddress!
         let natural: UnsafePointer<Int16> = natural.baseAddress!
         /// The magnitude of a coefficient down to the bit this scan sends.
+        var coding: JPEG.Arithmetic.Encoder.Registers = coder.registers
         @inline(__always)
         func level(_ k: Int) -> (magnitude: Int, negative: Bool) {
             let value: Int = .init(natural[zigzag[k]])
-            return (Int(value.magnitude) >> approximation, value < 0)
+            return (Int(value.magnitude) &>> approximation, value < 0)
         }
 
         // The last coefficient of the band that has anything by the end of
@@ -345,20 +350,20 @@ extension JPEG.Data.Spectral {
         while k <= last {
             var index: Int = 3 * (k - 1)
             if k > settled {
-                coder.encode(&ac[index], 0)
+                coding.encode(&ac[index], 0, into: &coder)
             }
             while true {
                 let coded: (magnitude: Int, negative: Bool) = level(k)
                 if coded.magnitude != 0 {
                     if coded.magnitude >> 1 != 0 {
-                        coder.encode(&ac[index + 2], coded.magnitude & 1)
+                        coding.encode(&ac[index + 2], coded.magnitude & 1, into: &coder)
                     } else {
-                        coder.encode(&ac[index + 1], 1)
-                        coder.encode(&statistics.fixed, coded.negative ? 1 : 0)
+                        coding.encode(&ac[index + 1], 1, into: &coder)
+                        coding.encode(&statistics.fixed, coded.negative ? 1 : 0, into: &coder)
                     }
                     break
                 }
-                coder.encode(&ac[index + 1], 0)
+                coding.encode(&ac[index + 1], 0, into: &coder)
                 index += 3
                 k += 1
             }
@@ -366,8 +371,9 @@ extension JPEG.Data.Spectral {
         }
 
         if k <= band.upperBound - 1 {
-            coder.encode(&ac[3 * (k - 1)], 1)
+            coding.encode(&ac[3 * (k - 1)], 1, into: &coder)
         }
+        coder.registers = coding
         }
         }
         }
