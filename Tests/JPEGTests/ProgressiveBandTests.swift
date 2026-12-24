@@ -456,7 +456,7 @@ extension AccelerateTests {
     /// the same bits.
     @Test(
         "bands encode progressive files to the tiers' bytes",
-        arguments: [false, true], [JPEG.Subsampling.s444, .s420]
+        arguments: [false, true], [JPEG.Subsampling.s444, .s422, .s420, .gray]
     )
     func bandsEncodeProgressive(_ accelerated: Bool, _ subsampling: JPEG.Subsampling) throws {
         if accelerated {
@@ -477,9 +477,11 @@ extension AccelerateTests {
             for (quality, restartInterval): (Int, Int)
                 in [(85, 0), (40, 3), (95, 1), (100, 8), (70, 50)]
             {
+                // Gray pixels make a gray file whatever sampling is asked
+                // for.
                 let format: JPEG.PixelFormat = [
-                    .rgb, .bgra, .argb, .bgr, .init(size: 4, red: 2, green: 1, blue: 0),
-                ][(index + quality) % 5]
+                    .rgb, .bgra, .argb, .bgr, .init(size: 4, red: 2, green: 1, blue: 0), .gray,
+                ][(index + quality / 5) % 6]
                 let image: JPEG.Image = Self.image(
                     width: width, height: height, format: format,
                     padding: (index + restartInterval) % 3 == 0 ? 7 : 0
@@ -530,7 +532,7 @@ extension AccelerateTests {
             pixels.append(sparse && state >> 60 != 0 ? 128 : value)
         }
         let image: JPEG.Image = .init(width: width, height: height, format: .rgb, pixels: pixels)
-        for subsampling: JPEG.Subsampling in [.s444, .s420] {
+        for subsampling: JPEG.Subsampling in [.s444, .s422, .s420, .gray] {
             for restartInterval: Int in [0, 7] {
                 let options: JPEG.EncodeOptions = .init(
                     quality: quality, subsampling: subsampling, progressive: true,
