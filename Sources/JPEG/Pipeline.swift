@@ -1144,11 +1144,11 @@ extension JPEG.BandEncoder {
         tables.push(chromaDC)
         tables.push(chromaAC)
 
-        // Every standard table has a reciprocal the kernel can hold. One
-        // that did not would go to the tiers.
+        // The tables in the form the kernel divides by. A table with a
+        // factor above 255 has none, and goes to the tiers.
         guard
-        let lumaReciprocal: [UInt16] = lumaQuanta.reciprocal(precision: 8)?.halved,
-        let chromaReciprocal: [UInt16] = chromaQuanta.reciprocal(precision: 8)?.halved
+        let lumaReciprocal: [UInt16] = lumaQuanta.scaled,
+        let chromaReciprocal: [UInt16] = chromaQuanta.scaled
         else {
             return false
         }
