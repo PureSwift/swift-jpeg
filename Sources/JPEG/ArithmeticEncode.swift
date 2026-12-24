@@ -18,6 +18,13 @@ extension JPEG.Data.Spectral {
         let total: Int = units.x * units.y
         let kind: JPEG.Header.Scan.Kind = scan.kind(process: self.layout.process)
 
+        // The conditioning of each component's tables, found once for the
+        // scan. It was found for every block, in two dictionaries.
+        var conditions: [(dc: JPEG.Arithmetic.Conditioning, ac: JPEG.Arithmetic.Conditioning)] = []
+        for component: JPEG.ScanComponent in scan.components {
+            conditions.append((conditioning.dc(component.dc), conditioning.ac(component.ac)))
+        }
+
         var output: [UInt8] = []
         var coder: JPEG.Arithmetic.Encoder = .init()
         var statistics: JPEG.Arithmetic.Statistics = .init(planes: self.planes.count)
@@ -49,7 +56,8 @@ extension JPEG.Data.Spectral {
                             kind: kind,
                             band: scan.band,
                             approximation: scan.approximation,
-                            conditioning: conditioning,
+                            dcConditioning: conditions[component].dc,
+                            acConditioning: conditions[component].ac,
                             coder: &coder,
                             statistics: &statistics,
                             slot: plane
@@ -90,13 +98,12 @@ extension JPEG.Data.Spectral {
         kind: JPEG.Header.Scan.Kind,
         band: Range<Int>,
         approximation: Int,
-        conditioning: JPEG.Arithmetic.Conditioners,
+        dcConditioning: JPEG.Arithmetic.Conditioning,
+        acConditioning: JPEG.Arithmetic.Conditioning,
         coder: inout JPEG.Arithmetic.Encoder,
         statistics: inout JPEG.Arithmetic.Statistics,
         slot: Int
     ) {
-        let dcConditioning: JPEG.Arithmetic.Conditioning = conditioning.dc(component.dc)
-        let acConditioning: JPEG.Arithmetic.Conditioning = conditioning.ac(component.ac)
 
         let first: Int
         let end: Int
