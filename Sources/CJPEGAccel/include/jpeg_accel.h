@@ -348,4 +348,51 @@ uint64_t jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL sample
                                               const uint16_t *JPEG_NONNULL reciprocals,
                                               int16_t *JPEG_NONNULL levels);
 
+/* The kernels of sixteen-bit samples, which the tiers run on, for NEON: each
+ * has the contract of the AVX2 kernel of the same name, and gives what it
+ * gives. They are what a file of twelve-bit samples or of arithmetic coding
+ * is decoded and encoded with, the band coders being for neither. */
+void jpeg_accel_dequantize_idct8_neon(const int16_t *JPEG_NONNULL levels,
+                                      const uint16_t *JPEG_NONNULL factors,
+                                      int32_t precision,
+                                      uint16_t *JPEG_NONNULL samples);
+
+void jpeg_accel_fdct8_quantize_neon(const uint16_t *JPEG_NONNULL samples,
+                                    intptr_t stride,
+                                    int32_t precision,
+                                    const uint32_t *JPEG_NONNULL multipliers,
+                                    const uint32_t *JPEG_NONNULL addends,
+                                    int16_t *JPEG_NONNULL levels);
+
+uint64_t jpeg_accel_nonzero_mask_neon(const int16_t *JPEG_NONNULL block);
+
+void jpeg_accel_upsample_pairs_neon(const uint16_t *JPEG_NONNULL above,
+                                    const uint16_t *JPEG_NONNULL below,
+                                    ptrdiff_t pairs,
+                                    int32_t v0,
+                                    int32_t v1,
+                                    uint16_t *JPEG_NONNULL out);
+
+void jpeg_accel_ycc_planar_to_rgb_neon(const uint16_t *JPEG_NONNULL y,
+                                       const uint16_t *JPEG_NONNULL cb,
+                                       const uint16_t *JPEG_NONNULL cr,
+                                       ptrdiff_t count,
+                                       int32_t shift,
+                                       uint8_t *JPEG_NONNULL rgb);
+
+void jpeg_accel_rgb_to_ycc_planar_neon(const uint8_t *JPEG_NONNULL pixels,
+                                       int32_t size,
+                                       int32_t red,
+                                       int32_t green,
+                                       int32_t blue,
+                                       ptrdiff_t count,
+                                       uint16_t *JPEG_NONNULL y,
+                                       uint16_t *JPEG_NONNULL cb,
+                                       uint16_t *JPEG_NONNULL cr);
+
+void jpeg_accel_box_pairs_neon(const uint16_t *JPEG_NONNULL above,
+                               const uint16_t *JPEG_NONNULL below,
+                               ptrdiff_t count,
+                               uint16_t *JPEG_NONNULL out);
+
 #endif
