@@ -553,7 +553,7 @@ extension JPEG.Data.Lossless {
         }
 
         samples.withUnsafeBufferPointer { (samples: UnsafeBufferPointer<UInt16>) in
-        for (component, plane): (Int, Int) in self.hollow ? [] : .init(planes.enumerated()) {
+        for (component, plane): (Int, Int) in planes.enumerated() where !self.hollow {
             let width: Int = self.planes[plane].size.x
             let source: UnsafePointer<UInt16> = samples.baseAddress! + component
             self.planes[plane].withUnsafeMutableSamples {
