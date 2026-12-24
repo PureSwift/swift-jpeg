@@ -12,6 +12,13 @@
 # not a failure — the comparison is extra, and a machine without the other
 # library is not broken.
 #
+# A second program, benchmark3.c, times what only the 3.x API can ask for:
+# arithmetic coding, twelve-bit samples, lossless files. A distribution's
+# libturbojpeg.so.0 is usually 2.x and cannot run it, so it runs only when
+# TURBOJPEG3_DIR names a directory holding a libjpeg-turbo 3 built for the
+# purpose, against that and against this library, and its cases join the
+# others below.
+#
 # Nothing here fails on a time. See the note on the performance job in
 # .github/workflows/ci.yml for why.
 #
@@ -33,6 +40,12 @@ cmake --build "$build" >/dev/null
     -I "$root/Sources/CTurboJPEG/include" \
     -o "$build/benchmark" "$root/Conformance/benchmark.c" \
     -L "$build" -lturbojpeg
+if [ -n "$TURBOJPEG3_DIR" ]; then
+    "$cc" -std=c99 -O2 -Wall -Wextra \
+        -I "$root/Sources/CTurboJPEG/include" \
+        -o "$build/benchmark3" "$root/Conformance/benchmark3.c" \
+        -L "$build" -lturbojpeg
+fi
 
 ours="$build/benchmark.ours.txt"
 theirs="$build/benchmark.theirs.txt"
@@ -46,6 +59,10 @@ theirs="$build/benchmark.theirs.txt"
 # the second run would actually measure.
 if [ -n "$TURBOJPEG_DIR" ]; then
     other="$TURBOJPEG_DIR"
+elif [ -n "$TURBOJPEG3_DIR" ] && ! { command -v ldconfig >/dev/null && ldconfig -p | grep -q 'libturbojpeg\.so\.0'; }; then
+    # No other to run the first program against but the one built for the
+    # second, which has the 2.x API as well.
+    other="$TURBOJPEG3_DIR"
 elif command -v ldconfig >/dev/null && ldconfig -p | grep -q 'libturbojpeg\.so\.0'; then
     other=""
 else
@@ -71,6 +88,10 @@ fi
 for round in 1 2 3; do
     LD_LIBRARY_PATH="$build" DYLD_LIBRARY_PATH="$build" "$build/benchmark" swift-jpeg | tee -a "$ours"
     LD_LIBRARY_PATH="$other" "$build/benchmark" libjpeg-turbo | tee -a "$theirs"
+    if [ -n "$TURBOJPEG3_DIR" ]; then
+        LD_LIBRARY_PATH="$build" DYLD_LIBRARY_PATH="$build" "$build/benchmark3" swift-jpeg | tee -a "$ours"
+        LD_LIBRARY_PATH="$TURBOJPEG3_DIR" "$build/benchmark3" libjpeg-turbo-3 | tee -a "$theirs"
+    fi
 done
 
 # The figure that matters: how fast this library is as a fraction of the
