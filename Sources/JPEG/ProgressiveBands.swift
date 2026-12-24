@@ -246,6 +246,114 @@ extension JPEG.BandDecoder {
 }
 
 extension JPEG.BandDecoder {
+    /// Reads one AC scan of a progressive file into the levels of the plane
+    /// it is a scan of, or says it could not.
+    ///
+    /// For the scan loop of `Spectral`, which is what reads a progressive
+    /// file `gather` does not: one of twelve-bit samples, or of a shape or
+    /// with segments `gather` has no use for. The AC scans are nearly all of
+    /// such a file, each of one component, and the loops that read them for
+    /// `gather` read them here.
+    ///
+    /// Those loops keep, for each block, which of its coefficients are not
+    /// zero, and `gather` has that from the scans before. Here it is found
+    /// from the levels, for a scan that refines, and that is the band's
+    /// worth of comparisons a block.
+    ///
+    /// False is for a scan these loops will not vouch for, and says nothing
+    /// of what was written before it was known: the caller puts the levels
+    /// back as they were and reads the scan the long way, which is what
+    /// says how it fails.
+    ///
+    /// - Parameters:
+    ///   - ecs: The scan's entropy coded data, restart markers and all.
+    ///   - units: How many blocks the scan codes, across and down.
+    ///   - pitch: How many blocks the plane holds across.
+    ///   - levels: The plane's coefficients, block after block.
+    static func decode(
+        ac ecs: UnsafeBufferPointer<UInt8>,
+        refining: Bool,
+        band: Range<Int>,
+        approximation: Int,
+        table: JPEG.Table.Huffman,
+        units: (x: Int, y: Int),
+        pitch: Int,
+        restartInterval: Int,
+        levels: UnsafeMutableBufferPointer<Int16>
+    ) -> Bool {
+        typealias Spectral = JPEG.Data.Spectral<JPEG.Common>
+
+        let count: Int = levels.count / 64
+        guard
+        approximation <= 13,
+        band.lowerBound >= 1, band.upperBound <= 64, !band.isEmpty,
+        units.x > 0, units.y > 0, units.x <= pitch,
+        (units.y - 1) * pitch + units.x <= count,
+        let base: UnsafeMutablePointer<Int16> = levels.baseAddress,
+        let intervals: [Range<Int>] = try? Spectral.intervals(
+            of: ecs, restartInterval: restartInterval
+        )
+        else {
+            return false
+        }
+
+        var flat: [Int32] = .init(repeating: 0, count: JPEG.Table.Huffman.flatCount)
+        flat.withUnsafeMutableBufferPointer {
+            table.flatten(into: $0.baseAddress!)
+        }
+        var masks: [UInt64] = .init(repeating: 0, count: count)
+        let extent: Extent = .init(first: 0, pitch: pitch, sampling: (1, 1), alone: units)
+        let total: Int = units.x * units.y
+
+        return masks.withUnsafeMutableBufferPointer { masks in
+        flat.withUnsafeBufferPointer { flat in
+        JPEG.zigzag.withUnsafeBufferPointer { zigzag in
+            let masks: UnsafeMutablePointer<UInt64> = masks.baseAddress!
+            let zigzag: UnsafePointer<Int> = zigzag.baseAddress!
+
+            if refining {
+                for block: Int in 0 ..< count {
+                    let held: UnsafeMutablePointer<Int16> = base + 64 * block
+                    var mask: UInt64 = 0
+                    for k: Int in band {
+                        mask |= (held[zigzag[k]] != 0 ? 1 : 0) &<< UInt64(k)
+                    }
+                    masks[block] = mask
+                }
+            }
+
+            var decoded: Int = 0
+            for interval: Range<Int> in intervals {
+                var reader: JPEG.Bitstream.Direct = .init(.init(rebasing: ecs[interval]))
+                let last: Int = restartInterval > 0
+                    ? Swift.min(total, decoded + restartInterval)
+                    : total
+                let ok: Bool = refining
+                    ? Self.decode(
+                        acRefining: decoded ..< last, extent: extent, across: units.x,
+                        band: band, approximation: approximation,
+                        table: flat.baseAddress!, zigzag: zigzag,
+                        levels: base, masks: masks, from: &reader
+                    )
+                    : Self.decode(
+                        acFirst: decoded ..< last, extent: extent, across: units.x,
+                        band: band, approximation: approximation,
+                        table: flat.baseAddress!, zigzag: zigzag,
+                        levels: base, masks: masks, from: &reader
+                    )
+                guard ok else {
+                    return false
+                }
+                decoded = last
+            }
+            return decoded == total
+        }
+        }
+        }
+    }
+}
+
+extension JPEG.BandDecoder {
     /// One bit, the next.
     @inline(__always)
     private static func bit(_ reader: inout JPEG.Bitstream.Direct) -> Bool {
