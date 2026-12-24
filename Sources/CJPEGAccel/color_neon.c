@@ -347,3 +347,138 @@ void jpeg_accel_ycc_rows_to_rgb_neon(const uint8_t *y, const uint8_t *cb,
 #endif
     ycc_rows_to_rgb_scalar(y + i, cb + i, cr + i, count - i, rgb + 3 * i);
 }
+
+/* Pixels to eight-bit Y, Cb and Cr, each in its own run, sixteen pixels an
+ * iteration.
+ *
+ * The sums are formed in 32-bit lanes by widening multiplies and are the
+ * definition's integers: luma's weights are all positive and fit an
+ * unsigned word, and the weight of 32768 in each chroma is a widening
+ * shift. The rounding narrow adds the half and drops sixteen bits in one
+ * instruction. */
+static void rgb_rows_to_ycc_scalar(const uint8_t *pixels, int32_t size,
+                                   int32_t red, int32_t green, int32_t blue,
+                                   ptrdiff_t count, uint8_t *y, uint8_t *cb,
+                                   uint8_t *cr) {
+    for (ptrdiff_t i = 0; i < count; ++i) {
+        const int32_t r = pixels[i * size + red];
+        const int32_t g = pixels[i * size + green];
+        const int32_t b = pixels[i * size + blue];
+        const int32_t luma = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+        const int32_t u =
+            ((-11059 * r - 21709 * g + 32768 * b + 32768) >> 16) + 128;
+        const int32_t v =
+            ((32768 * r - 27439 * g - 5329 * b + 32768) >> 16) + 128;
+        y[i] = (uint8_t)(luma < 0 ? 0 : luma > 255 ? 255 : luma);
+        cb[i] = (uint8_t)(u < 0 ? 0 : u > 255 ? 255 : u);
+        cr[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+
+/* Eight pixels, a channel to a register of bytes. */
+static inline void forward_bytes8(uint8x8_t r8, uint8x8_t g8, uint8x8_t b8,
+                                  uint8_t *y, uint8_t *cb, uint8_t *cr) {
+    const uint16x8_t r = vmovl_u8(r8);
+    const uint16x8_t g = vmovl_u8(g8);
+    const uint16x8_t b = vmovl_u8(b8);
+
+    uint32x4_t lumaLow = vmull_n_u16(vget_low_u16(r), 19595);
+    lumaLow = vmlal_n_u16(lumaLow, vget_low_u16(g), 38470);
+    lumaLow = vmlal_n_u16(lumaLow, vget_low_u16(b), 7471);
+    uint32x4_t lumaHigh = vmull_high_n_u16(r, 19595);
+    lumaHigh = vmlal_high_n_u16(lumaHigh, g, 38470);
+    lumaHigh = vmlal_high_n_u16(lumaHigh, b, 7471);
+    vst1_u8(y, vqmovn_u16(vcombine_u16(vrshrn_n_u32(lumaLow, 16),
+                                       vrshrn_n_u32(lumaHigh, 16))));
+
+    const int16x8_t rs = vreinterpretq_s16_u16(r);
+    const int16x8_t gs = vreinterpretq_s16_u16(g);
+    const int16x8_t bs = vreinterpretq_s16_u16(b);
+    const int16x8_t bias = vdupq_n_s16(128);
+
+    int32x4_t cbLow = vmull_n_s16(vget_low_s16(rs), -11059);
+    cbLow = vmlal_n_s16(cbLow, vget_low_s16(gs), -21709);
+    cbLow = vaddq_s32(cbLow, vshll_n_s16(vget_low_s16(bs), 15));
+    int32x4_t cbHigh = vmull_high_n_s16(rs, -11059);
+    cbHigh = vmlal_high_n_s16(cbHigh, gs, -21709);
+    cbHigh = vaddq_s32(cbHigh, vshll_high_n_s16(bs, 15));
+    vst1_u8(cb, vqmovun_s16(vaddq_s16(
+                    vcombine_s16(vrshrn_n_s32(cbLow, 16),
+                                 vrshrn_n_s32(cbHigh, 16)),
+                    bias)));
+
+    int32x4_t crLow = vmull_n_s16(vget_low_s16(gs), -27439);
+    crLow = vmlal_n_s16(crLow, vget_low_s16(bs), -5329);
+    crLow = vaddq_s32(crLow, vshll_n_s16(vget_low_s16(rs), 15));
+    int32x4_t crHigh = vmull_high_n_s16(gs, -27439);
+    crHigh = vmlal_high_n_s16(crHigh, bs, -5329);
+    crHigh = vaddq_s32(crHigh, vshll_high_n_s16(rs, 15));
+    vst1_u8(cr, vqmovun_s16(vaddq_s16(
+                    vcombine_s16(vrshrn_n_s32(crLow, 16),
+                                 vrshrn_n_s32(crHigh, 16)),
+                    bias)));
+}
+
+#endif
+
+void jpeg_accel_rgb_rows_to_ycc_neon(const uint8_t *pixels, int32_t size,
+                                     int32_t red, int32_t green, int32_t blue,
+                                     ptrdiff_t count, uint8_t *y, uint8_t *cb,
+                                     uint8_t *cr) {
+    ptrdiff_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (size == 3 || size == 4) {
+        for (; i + 16 <= count; i += 16) {
+            const uint8_t *p = pixels + i * size;
+            uint8x16_t channels[4];
+            if (size == 3) {
+                const uint8x16x3_t in = vld3q_u8(p);
+                channels[0] = in.val[0];
+                channels[1] = in.val[1];
+                channels[2] = in.val[2];
+                channels[3] = in.val[0];
+            } else {
+                const uint8x16x4_t in = vld4q_u8(p);
+                channels[0] = in.val[0];
+                channels[1] = in.val[1];
+                channels[2] = in.val[2];
+                channels[3] = in.val[3];
+            }
+            forward_bytes8(vget_low_u8(channels[red]),
+                           vget_low_u8(channels[green]),
+                           vget_low_u8(channels[blue]), y + i, cb + i, cr + i);
+            forward_bytes8(vget_high_u8(channels[red]),
+                           vget_high_u8(channels[green]),
+                           vget_high_u8(channels[blue]), y + i + 8, cb + i + 8,
+                           cr + i + 8);
+        }
+    }
+#endif
+    rgb_rows_to_ycc_scalar(pixels + i * size, size, red, green, blue, count - i,
+                           y + i, cb + i, cr + i);
+}
+
+/* Two rows of bytes averaged in two by two boxes, sixteen outputs an
+ * iteration: a pairwise widening add sums each horizontal pair, and the
+ * rounding narrow adds the two and drops two bits. */
+void jpeg_accel_box_pairs_bytes_neon(const uint8_t *above, const uint8_t *below,
+                                     ptrdiff_t count, uint8_t *out) {
+    ptrdiff_t i = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    for (; i + 16 <= count; i += 16) {
+        const uint16x8_t low = vaddq_u16(vpaddlq_u8(vld1q_u8(above + 2 * i)),
+                                         vpaddlq_u8(vld1q_u8(below + 2 * i)));
+        const uint16x8_t high =
+            vaddq_u16(vpaddlq_u8(vld1q_u8(above + 2 * i + 16)),
+                      vpaddlq_u8(vld1q_u8(below + 2 * i + 16)));
+        vst1q_u8(out + i,
+                 vcombine_u8(vrshrn_n_u16(low, 2), vrshrn_n_u16(high, 2)));
+    }
+#endif
+    for (; i < count; ++i) {
+        out[i] = (uint8_t)((above[2 * i] + above[2 * i + 1] + below[2 * i]
+                            + below[2 * i + 1] + 2) >> 2);
+    }
+}
