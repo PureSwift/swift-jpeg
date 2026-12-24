@@ -104,21 +104,23 @@ public func tj3Compress8(
         // this function otherwise builds. It writes the same file: the
         // layout, tables and options below are the ones it uses.
         //
-        // Not taken for gray, which has no colour to convert; for lossless;
-        // or for a sampling the engine's options have no name for.
+        // Not taken for lossless, or for a sampling the engine's options
+        // have no name for. Gray is one component whatever sampling came
+        // with it, and the engine is told so, or sees so from the pixels.
         let direct: JPEG.Subsampling?
         switch (sampling.luma.x, sampling.luma.y) {
-        case (1, 1):    direct = .s444
-        case (2, 1):    direct = .s422
-        case (2, 2):    direct = .s420
-        default:        direct = nil
+        case _ where gray:  direct = .gray
+        case (1, 1):        direct = .s444
+        case (2, 1):        direct = .s422
+        case (2, 2):        direct = .s420
+        default:            direct = nil
         }
-        if !gray, !lossless, let direct: JPEG.Subsampling = direct {
+        if !lossless, let direct: JPEG.Subsampling = direct {
             // Restart intervals as below: rows win over blocks.
             let rows: Int32 = instance.parameter(TJPARAM_RESTARTROWS)
             let blocks: Int32 = instance.parameter(TJPARAM_RESTARTBLOCKS)
-            let across: Int =
-                (.init(width) + 8 * sampling.luma.x - 1) / (8 * sampling.luma.x)
+            let lumaAcross: Int = gray ? 1 : sampling.luma.x
+            let across: Int = (.init(width) + 8 * lumaAcross - 1) / (8 * lumaAcross)
 
             var encoded: [UInt8] = []
             try JPEG.encode(
