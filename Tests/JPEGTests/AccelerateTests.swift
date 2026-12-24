@@ -983,4 +983,54 @@ struct AccelerateTests {
             }
         }
     }
+
+    /// The arithmetic encoder finds what a block holds by the nonzero scan
+    /// where one is installed and by reading the block where none is, and
+    /// the two must write the same file.
+    ///
+    /// Progressive as well as sequential, since a progressive scan codes a
+    /// coefficient without its low bits and one that is not zero may be
+    /// nothing to the scan: the kernel marks it and the encoder must not
+    /// code it. The pixels are noisy so that there are many of those.
+    @Test("arithmetic encoding with the nonzero scan matches without")
+    func arithmeticNonzero() throws {
+        var generator: Generator = .init(seed: 0xA51C)
+        let variants: [JPEG.EncodeOptions] = [
+            .init(subsampling: .s420, arithmetic: true),
+            .init(quality: 90, subsampling: .s444, arithmetic: true, restartInterval: 2),
+            .init(subsampling: .s420, progressive: true, arithmetic: true),
+            .init(quality: 95, subsampling: .s422, progressive: true, arithmetic: true),
+        ]
+
+        try Self.accelerated { _ in
+            let scan: JPEG.Kernel.NonzeroMask? = JPEG.Kernel.nonzeroMask
+            guard scan != nil else {
+                return
+            }
+
+            for (width, height): (Int, Int) in [(8, 8), (33, 17), (133, 101)] {
+                var pixels: [UInt8] = .init(repeating: 0, count: width * height * 3)
+                for i: Int in pixels.indices {
+                    pixels[i] = .init(truncatingIfNeeded: i / 5 + .init(generator.next() >> 59))
+                }
+                let image: JPEG.Image = .init(
+                    width: width, height: height, format: .rgb,
+                    stride: width * 3, pixels: pixels
+                )
+
+                for options: JPEG.EncodeOptions in variants {
+                    JPEG.Kernel.nonzeroMask = scan
+                    let actual: [UInt8] = try JPEG.encode(image, options: options)
+
+                    JPEG.Kernel.nonzeroMask = nil
+                    let expected: [UInt8] = try JPEG.encode(image, options: options)
+
+                    #expect(
+                        actual == expected,
+                        "\(width)x\(height) progressive \(options.progressive) quality \(options.quality)"
+                    )
+                }
+            }
+        }
+    }
 }
