@@ -50,6 +50,9 @@ extension JPEG {
         private let tables: [Int32]
         /// The 64 quantization factors of each component.
         private let factors: [UInt16]
+        /// The coefficients of a progressive file, which are all read
+        /// before any of it can be written; `nil` for a baseline one.
+        private let stored: Stored?
     }
 }
 
@@ -165,9 +168,12 @@ extension JPEG.BandDecoder {
         restartInterval: Int,
         metadata: [JPEG.Metadata]
     ) throws(JPEG.Failure) -> Self? {
+        let progressive: Bool
         switch frame.process {
         case .baseline, .extended(coding: .huffman, differential: false):
-            break
+            progressive = false
+        case .progressive(coding: .huffman, differential: false):
+            progressive = true
         default:
             return nil
         }
@@ -179,19 +185,6 @@ extension JPEG.BandDecoder {
         switch layout.format {
         case .y, .ycc:  break
         default:        return nil
-        }
-
-        // One scan carrying every component, in the order of the planes.
-        let scan: JPEG.Header.Scan = try .parse(data, process: frame.process)
-        guard scan.components.count == layout.planes.count else {
-            return nil
-        }
-        for (key, component): (JPEG.Component.Key, JPEG.ScanComponent)
-            in zip(layout.keys, scan.components)
-        {
-            guard component.component == key else {
-                return nil
-            }
         }
 
         let unit: JPEG.Component.Sampling = .init(x: 1, y: 1)
@@ -213,6 +206,66 @@ extension JPEG.BandDecoder {
             }
         default:
             return nil
+        }
+
+        if progressive {
+            // Many scans, and every one of them read here, before there is
+            // anything to hand back: see `gather`.
+            var extents: [Extent] = []
+            var factors: [UInt16] = []
+            var count: Int = 0
+            let single: JPEG.Header.Scan = .init(
+                band: 0 ..< 1, bits: 0 ..< Int.max,
+                components: [.init(component: layout.keys[0], dc: 0, ac: 0)]
+            )
+            for plane: Int in layout.planes.indices {
+                guard let table: JPEG.Table.Quantization = quanta[layout.planes[plane].selector]
+                else {
+                    return nil
+                }
+                factors.append(contentsOf: table.factors)
+                let blocks: (x: Int, y: Int) = layout.blocks(plane: plane)
+                extents.append(.init(
+                    first: count,
+                    pitch: blocks.x,
+                    sampling: plane == 0 ? luma : 1,
+                    alone: layout.blocks(plane: plane, scan: single)
+                ))
+                count += blocks.x * blocks.y
+            }
+            guard let stored: Stored = Self.gather(
+                bytes, layout: layout, extents: extents, count: count,
+                scan: data, start: start, huffman: huffman,
+                restartInterval: restartInterval
+            ) else {
+                return nil
+            }
+            return .init(
+                width: frame.width,
+                height: frame.height,
+                metadata: metadata,
+                components: layout.planes.count,
+                luma: luma,
+                mcus: layout.mcus,
+                ecs: start ..< start,
+                restartInterval: 0,
+                tables: [],
+                factors: factors,
+                stored: stored
+            )
+        }
+
+        // One scan carrying every component, in the order of the planes.
+        let scan: JPEG.Header.Scan = try .parse(data, process: frame.process)
+        guard scan.components.count == layout.planes.count else {
+            return nil
+        }
+        for (key, component): (JPEG.Component.Key, JPEG.ScanComponent)
+            in zip(layout.keys, scan.components)
+        {
+            guard component.component == key else {
+                return nil
+            }
         }
 
         let flat: Int = JPEG.Table.Huffman.flatCount
@@ -262,7 +315,8 @@ extension JPEG.BandDecoder {
             ecs: start ..< end,
             restartInterval: restartInterval,
             tables: tables,
-            factors: factors
+            factors: factors,
+            stored: nil
         )
     }
 
@@ -410,6 +464,29 @@ extension JPEG.BandDecoder {
     /// Decodes the file this was initialized with, read where it lies.
     func decode(
         _ bytes: UnsafeBufferPointer<UInt8>,
+        as format: JPEG.PixelFormat,
+        into output: UnsafeMutablePointer<UInt8>,
+        stride: Int
+    ) throws(JPEG.Failure) {
+        guard let stored: Stored = self.stored else {
+            return try self.decode(bytes, stored: nil, as: format, into: output, stride: stride)
+        }
+        try stored.levels.withUnsafeBufferPointer { (levels) throws(JPEG.Failure) in
+            try stored.masks.withUnsafeBufferPointer { (masks) throws(JPEG.Failure) in
+                try self.decode(
+                    bytes, stored: (levels.baseAddress!, masks.baseAddress!),
+                    as: format, into: output, stride: stride
+                )
+            }
+        }
+    }
+
+    /// -   Parameter stored: The levels and masks of ``Stored``, for a
+    ///     progressive file. Its blocks are then taken from there, and the
+    ///     file is not read.
+    private func decode(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        stored: (levels: UnsafePointer<Int16>, masks: UnsafePointer<UInt64>)?,
         as format: JPEG.PixelFormat,
         into output: UnsafeMutablePointer<UInt8>,
         stride: Int
@@ -562,9 +639,9 @@ extension JPEG.BandDecoder {
             let data: UnsafeBufferPointer<UInt8> = .init(
                 start: bytes.baseAddress! + self.ecs.lowerBound, count: self.ecs.count
             )
-            let intervals: [Range<Int>] = try Spectral.intervals(
-                of: data, restartInterval: restartInterval
-            )
+            let intervals: [Range<Int>] = stored == nil
+                ? try Spectral.intervals(of: data, restartInterval: restartInterval)
+                : []
             var interval: Int = -1
             var reader: JPEG.Bitstream.Direct = .init(.init(start: data.baseAddress!, count: 0))
             var predictors: (Int32, Int32, Int32) = (0, 0, 0)
@@ -573,6 +650,41 @@ extension JPEG.BandDecoder {
 
             for row: Int in 0 ..< mcus.y {
                 for column: Int in 0 ..< mcus.x {
+                    if let stored: (levels: UnsafePointer<Int16>, masks: UnsafePointer<UInt64>) =
+                        stored
+                    {
+                        // A block whose mask is empty has nothing but its DC
+                        // term, which is all `reconstruct` asks about.
+                        let across: Int = mcus.x * luma
+                        for v: Int in 0 ..< luma {
+                            for h: Int in 0 ..< luma {
+                                let at: Int = (row * luma + v) * across + column * luma + h
+                                Self.reconstruct(
+                                    stored.levels + 64 * at,
+                                    last: stored.masks[at] == 0 ? 0 : 1, factors: factors,
+                                    into: lumaBand + (v * 8 * lumaPitch + (column * luma + h) * 8),
+                                    stride: lumaPitch, kernel: inverse
+                                )
+                            }
+                        }
+                        if chroma {
+                            let cb: Int = across * mcus.y * luma + row * mcus.x + column
+                            let cr: Int = cb + units
+                            Self.reconstruct(
+                                stored.levels + 64 * cb,
+                                last: stored.masks[cb] == 0 ? 0 : 1, factors: factors + 64,
+                                into: cbBand + (chromaPitch + column * 8),
+                                stride: chromaPitch, kernel: inverse
+                            )
+                            Self.reconstruct(
+                                stored.levels + 64 * cr,
+                                last: stored.masks[cr] == 0 ? 0 : 1, factors: factors + 128,
+                                into: crBand + (chromaPitch + column * 8),
+                                stride: chromaPitch, kernel: inverse
+                            )
+                        }
+                        continue
+                    }
                     if decoded == end {
                         // What the tiers' loop over the intervals comes to:
                         // running out of them with MCUs still owed is a
