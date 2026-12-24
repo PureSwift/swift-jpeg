@@ -325,17 +325,46 @@ void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
  *
  *     (n * (h << 16 | l)) >> 32  ==  (n * h + ((n * l) >> 16)) >> 16
  *
- * and the widening multiply gives both products four lanes at a time. */
+ * and the widening multiply gives both products four lanes at a time.
+ *
+ * The levels are then put in zigzag order, the order they are coded in,
+ * and the ones that are not zero are marked in the mask handed back. Each
+ * row of output is a table lookup into the first four rows of levels and
+ * another into the last four, with an index out of range giving zero, so
+ * the two are joined with an OR. The tables are the zigzag written out in
+ * bytes. */
+static const uint8_t zigzag_low[8][16] = {
+    {  0,   1,   2,   3,  16,  17,  32,  33,  18,  19,   4,   5,   6,   7,  20,  21},
+    { 34,  35,  48,  49, 255, 255,  50,  51,  36,  37,  22,  23,   8,   9,  10,  11},
+    { 24,  25,  38,  39,  52,  53, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
+    { 54,  55,  40,  41,  26,  27,  12,  13,  14,  15,  28,  29,  42,  43,  56,  57},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
+    { 58,  59,  44,  45,  30,  31,  46,  47,  60,  61, 255, 255, 255, 255, 255, 255},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  62,  63, 255, 255, 255, 255},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
+};
+
+static const uint8_t zigzag_high[8][16] = {
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
+    {255, 255, 255, 255,   0,   1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
+    {255, 255, 255, 255, 255, 255,   2,   3,  16,  17,  32,  33,  18,  19,   4,   5},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
+    {  6,   7,  20,  21,  34,  35,  48,  49,  50,  51,  36,  37,  22,  23,   8,   9},
+    {255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  10,  11,  24,  25,  38,  39},
+    { 52,  53,  54,  55,  40,  41,  26,  27,  12,  13, 255, 255,  14,  15,  28,  29},
+    { 42,  43,  56,  57,  58,  59,  44,  45,  30,  31,  46,  47,  60,  61,  62,  63},
+};
+
 static inline uint16x4_t quantize4(uint16x4_t n, uint16x4_t high,
                                    uint16x4_t low) {
     return vshrn_n_u32(vsraq_n_u32(vmull_u16(n, high), vmull_u16(n, low), 16),
                        16);
 }
 
-void jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
-                                          ptrdiff_t stride,
-                                          const uint16_t *JPEG_NONNULL reciprocals,
-                                          int16_t *JPEG_NONNULL levels) {
+uint64_t jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
+                                              ptrdiff_t stride,
+                                              const uint16_t *JPEG_NONNULL reciprocals,
+                                              int16_t *JPEG_NONNULL levels) {
     const int16x8_t level = vdupq_n_s16(128);
     v8 d[8];
     for (int i = 0; i < 8; i++) {
@@ -351,6 +380,7 @@ void jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
     transpose8(d);
     fdct_pass(d, CONST_BITS + PASS_BITS + SCALE_BITS, -(PASS_BITS + SCALE_BITS));
 
+    uint8x16x4_t front, back;
     for (int i = 0; i < 8; i++) {
         const int16x8_t value =
             vcombine_s16(vqmovn_s32(d[i].lo), vqmovn_s32(d[i].hi));
@@ -364,10 +394,28 @@ void jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
             quantize4(vget_high_u16(n), vget_high_u16(high),
                       vget_high_u16(low)));
         const int16x8_t sign = vshrq_n_s16(value, 15);
-        vst1q_s16(levels + i * 8,
-                  vsubq_s16(veorq_s16(vreinterpretq_s16_u16(magnitude), sign),
-                            sign));
+        const uint8x16_t row = vreinterpretq_u8_s16(vsubq_s16(
+            veorq_s16(vreinterpretq_s16_u16(magnitude), sign), sign));
+        if (i < 4) {
+            front.val[i] = row;
+        } else {
+            back.val[i - 4] = row;
+        }
     }
+
+    /* A bit for each word of a row, to add up into a byte of the mask. */
+    static const uint16_t weights[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const uint16x8_t weight = vld1q_u16(weights);
+    uint64_t mask = 0;
+    for (int i = 0; i < 8; i++) {
+        const uint16x8_t row = vreinterpretq_u16_u8(
+            vorrq_u8(vqtbl4q_u8(front, vld1q_u8(zigzag_low[i])),
+                     vqtbl4q_u8(back, vld1q_u8(zigzag_high[i]))));
+        vst1q_u16((uint16_t *)(levels + i * 8), row);
+        mask |= (uint64_t)vaddvq_u16(vandq_u16(vtstq_u16(row, row), weight))
+                << (8 * i);
+    }
+    return mask;
 }
 
 #else
@@ -389,11 +437,12 @@ void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
     (void)levels; (void)factors; (void)rows; (void)stride;
 }
 
-void jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
-                                          ptrdiff_t stride,
-                                          const uint16_t *JPEG_NONNULL reciprocals,
-                                          int16_t *JPEG_NONNULL levels) {
+uint64_t jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
+                                              ptrdiff_t stride,
+                                              const uint16_t *JPEG_NONNULL reciprocals,
+                                              int16_t *JPEG_NONNULL levels) {
     (void)samples; (void)stride; (void)reciprocals; (void)levels;
+    return 0;
 }
 
 #endif
