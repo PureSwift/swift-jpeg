@@ -135,6 +135,30 @@ int main(void)
     printf("  info  12-bit worst-case deviation %ld of 4095\n", worst);
     check(worst < 400, "12-bit survives the round trip");
 
+    /* Colour pixels to a file with no chroma, which is one sample kept of
+     * each three given. This once wrote all three into room for one, and
+     * the last pixel's went past the end of it. */
+    tj3Set(c12, TJPARAM_SUBSAMP, TJSAMP_GRAY);
+    unsigned char *gray12 = NULL; size_t graySize12 = 0;
+    rc = tj3Compress12(c12, wide, width, 0, height, TJPF_RGB, &gray12, &graySize12);
+    check(rc == 0 && graySize12 > 0 && graySize12 < size12,
+          "colour pixels compress to a smaller 12-bit gray file");
+    short *luma12 = malloc((size_t)width * height * sizeof(short));
+    rc = tj3Decompress12(d12, gray12, graySize12, luma12, 0, TJPF_GRAY);
+    check(rc == 0, "which decompresses");
+    worst = 0;
+    for (long k = 0; k < (long)width * height; k++) {
+        /* Luma, by the weights the conversion uses, to within what
+         * quantization and the eight bits it is computed at allow. */
+        long y = (299 * (long)wide[3 * k] + 587 * (long)wide[3 * k + 1]
+                  + 114 * (long)wide[3 * k + 2]) / 1000;
+        long e = labs(y - (long)luma12[k]);
+        if (e > worst) worst = e;
+    }
+    printf("  info  12-bit luma worst-case deviation %ld of 4095\n", worst);
+    check(worst < 400, "to the luma of the pixels it was given");
+    tj3Free(gray12); free(luma12);
+
     /* 16-bit was checked here as a refusal until the lossless process made it
      * real. It is exercised properly further down. */
 
