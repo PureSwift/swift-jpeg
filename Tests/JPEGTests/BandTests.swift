@@ -870,8 +870,20 @@ extension AccelerateTests {
 
             for round: Int in 0 ..< 3000 {
                 for stride: Int in [8, 11, 40] {
-                    // Noise, flat blocks, steps and extremes.
+                    // Noise, flat blocks, steps and extremes — and first of
+                    // all the blocks that drive one coefficient as far as
+                    // it will go: each of the 64 basis functions at full
+                    // swing, either way up. The kernels keep their values
+                    // in sixteen bits, and these are what would not fit
+                    // if anything did not.
                     let samples: [UInt8] = (0 ..< stride * 8).map {
+                        if round < 128 {
+                            let (u, v): (Int, Int) = (round & 7, round >> 3 & 7)
+                            let (x, y): (Int, Int) = ($0 % stride & 7, $0 / stride)
+                            let across: Bool = cos(Double((2 * x + 1) * u) * .pi / 16) > 0
+                            let down: Bool = cos(Double((2 * y + 1) * v) * .pi / 16) > 0
+                            return (across == down) == (round < 64) ? 255 : 0
+                        }
                         switch round % 4 {
                         case 0:     return .init(truncatingIfNeeded: noise.next() >> 24)
                         case 1:     return .init(round & 0xFF)
