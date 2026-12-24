@@ -539,12 +539,19 @@ extension JPEG.Kernel {
     /// high halves of the multipliers, their 64 low halves, and the 64
     /// addends. The coefficients of eight-bit samples fit sixteen bits,
     /// which is what lets a kernel quantize sixteen to a register.
+    ///
+    /// The levels are written in zigzag order, the order they are coded
+    /// in, where every other kernel here keeps a block in rows; the table
+    /// stays in rows. What comes back is a mask with bit `z` set when the
+    /// level at zigzag position `z` is not zero. A block goes from this
+    /// straight to the entropy coder, which wants exactly those two things
+    /// and would otherwise work them out a coefficient at a time.
     public typealias ForwardTransformQuantizeBytes = @convention(c) (
         _ samples: UnsafePointer<UInt8>,
         _ stride: Int,
         _ reciprocals: UnsafePointer<UInt16>,
         _ levels: UnsafeMutablePointer<Int16>
-    ) -> Void
+    ) -> UInt64
 
     public nonisolated(unsafe)
     static var forwardColorTransformBytes: ForwardColorTransformBytes =
@@ -593,17 +600,24 @@ extension JPEG.Kernel {
                 JPEG.FDCT.transform8(.init(wide), precision: 8, into: coefficients)
                 // The reciprocal quantizer of `FDCT.quantize(_:by:into:)`,
                 // with the shift its narrowed table implies.
+                var mask: UInt64 = 0
                 for z: Int in 0 ..< 64 {
-                    let coefficient: Int32 = coefficients[z]
+                    let index: Int = JPEG.zigzag[z]
+                    let coefficient: Int32 = coefficients[index]
                     let multiplier: UInt64 =
-                        .init(reciprocals[z]) &<< 16 | .init(reciprocals[64 + z])
+                        .init(reciprocals[index]) &<< 16 | .init(reciprocals[64 + index])
                     let numerator: UInt64 =
-                        .init(coefficient.magnitude) &+ .init(reciprocals[128 + z])
+                        .init(coefficient.magnitude) &+ .init(reciprocals[128 + index])
                     let magnitude: UInt64 = (numerator &* multiplier) &>> 32
-                    levels[z] = .init(
+                    let level: Int16 = .init(
                         truncatingIfNeeded: coefficient < 0 ? -Int64(magnitude) : .init(magnitude)
                     )
+                    levels[z] = level
+                    if level != 0 {
+                        mask |= 1 &<< UInt64(z)
+                    }
                 }
+                return mask
             }
         }
     }
