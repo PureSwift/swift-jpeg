@@ -45,7 +45,8 @@ extension JPEG {
         /// Where the entropy coded data lies in the file.
         private let ecs: Range<Int>
         private let restartInterval: Int
-        /// The DC then the AC table of each component, flattened.
+        /// The DC then the AC table of each component, flattened, and
+        /// after all of those each component's AC table shortened.
         private let tables: [Int32]
         /// The 64 quantization factors of each component.
         private let factors: [UInt16]
@@ -215,7 +216,11 @@ extension JPEG.BandDecoder {
         }
 
         let flat: Int = JPEG.Table.Huffman.flatCount
-        var tables: [Int32] = .init(repeating: 0, count: 2 * flat * scan.components.count)
+        let short: Int = JPEG.Data.Spectral<JPEG.Common>.shortCount
+        let shorts: Int = 2 * flat * scan.components.count
+        var tables: [Int32] = .init(
+            repeating: 0, count: (2 * flat + short) * scan.components.count
+        )
         var factors: [UInt16] = []
         for (index, component): (Int, JPEG.ScanComponent) in scan.components.enumerated() {
             guard
@@ -228,6 +233,10 @@ extension JPEG.BandDecoder {
             tables.withUnsafeMutableBufferPointer {
                 dc.flatten(into: $0.baseAddress! + 2 * flat * index)
                 ac.flatten(into: $0.baseAddress! + 2 * flat * index + flat)
+                JPEG.Data.Spectral<JPEG.Common>.shorten(
+                    ac: $0.baseAddress! + 2 * flat * index + flat,
+                    into: $0.baseAddress! + shorts + short * index
+                )
             }
             factors.append(contentsOf: table.factors)
         }
@@ -463,6 +472,8 @@ extension JPEG.BandDecoder {
                 .assumingMemoryBound(to: UInt64.self)
             let zigzag: UnsafePointer<Int> = zigzag.baseAddress!
             let tables: UnsafePointer<Int32> = tables.baseAddress!
+            let shorts: UnsafePointer<Int32> = tables + 2 * flat * self.components
+            let short: Int = Spectral.shortCount
             let factors: UnsafePointer<UInt16> = factors.baseAddress!
 
             /// Writes row `y` of the image from a row of each plane at full
@@ -590,7 +601,8 @@ extension JPEG.BandDecoder {
                             }
                             let last: Int = try Spectral.decode(
                                 block: levels, dc: tables, ac: tables + flat,
-                                zigzag: zigzag, from: &reader, predictor: &predictors.0
+                                zigzag: zigzag, from: &reader, predictor: &predictors.0,
+                                short: shorts
                             )
                             Self.reconstruct(
                                 levels, last: last, factors: factors,
@@ -605,7 +617,8 @@ extension JPEG.BandDecoder {
                         }
                         let first: Int = try Spectral.decode(
                             block: levels, dc: tables + 2 * flat, ac: tables + 3 * flat,
-                            zigzag: zigzag, from: &reader, predictor: &predictors.1
+                            zigzag: zigzag, from: &reader, predictor: &predictors.1,
+                            short: shorts + short
                         )
                         if chroma {
                             Self.reconstruct(
@@ -619,7 +632,8 @@ extension JPEG.BandDecoder {
                         }
                         let second: Int = try Spectral.decode(
                             block: levels, dc: tables + 4 * flat, ac: tables + 5 * flat,
-                            zigzag: zigzag, from: &reader, predictor: &predictors.2
+                            zigzag: zigzag, from: &reader, predictor: &predictors.2,
+                            short: shorts + 2 * short
                         )
                         if chroma {
                             Self.reconstruct(
