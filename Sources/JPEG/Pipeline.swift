@@ -268,7 +268,7 @@ extension JPEG.BandDecoder {
 
     /// The position of the `0xFF` that ends entropy coded data starting at
     /// `start`, or `nil` if the bytes run out first.
-    private static func terminator(of bytes: UnsafeBufferPointer<UInt8>, from start: Int) -> Int? {
+    static func terminator(of bytes: UnsafeBufferPointer<UInt8>, from start: Int) -> Int? {
         let count: Int = bytes.count
         let base: UnsafeRawPointer = .init(bytes.baseAddress!)
         var i: Int = start
