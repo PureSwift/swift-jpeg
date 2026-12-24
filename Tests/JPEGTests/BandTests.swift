@@ -696,6 +696,8 @@ extension AccelerateTests {
             let table: JPEG.Table.Quantization =
                 .standard(kind, quality: quality, target: 0, baseline: true)
             let reciprocal: [UInt16] = try #require(table.reciprocal(precision: 8)?.halved)
+            let narrowed: (multipliers: [UInt32], addends: [UInt32]) =
+                try #require(table.reciprocal(precision: 8)?.narrowed)
 
             for round: Int in 0 ..< 3000 {
                 for stride: Int in [8, 11, 40] {
@@ -710,15 +712,47 @@ extension AccelerateTests {
                     }
                     var expected: [Int16] = .init(repeating: 0x5A5A, count: 66)
                     var actual: [Int16] = expected
-                    expected.withUnsafeMutableBufferPointer {
-                        portable.2(
-                            samples, stride, reciprocal, $0.baseAddress! + 1
-                        )
+                    let expectedMask: UInt64 = expected.withUnsafeMutableBufferPointer {
+                        portable.2(samples, stride, reciprocal, $0.baseAddress! + 1)
                     }
-                    actual.withUnsafeMutableBufferPointer {
-                        installed.2(
-                            samples, stride, reciprocal, $0.baseAddress! + 1
-                        )
+                    let actualMask: UInt64 = actual.withUnsafeMutableBufferPointer {
+                        installed.2(samples, stride, reciprocal, $0.baseAddress! + 1)
+                    }
+                    // The portable kernel is itself held to what the tiers
+                    // make of the block: their transform and quantizer, in
+                    // rows, put in zigzag order here.
+                    if round < 40 {
+                        let wide: [UInt16] = (0 ..< 64).map {
+                            .init(samples[($0 >> 3) * stride + $0 & 7])
+                        }
+                        var coefficients: [Int32] = .init(repeating: 0, count: 64)
+                        wide.withUnsafeBufferPointer { wide in
+                            coefficients.withUnsafeMutableBufferPointer {
+                                JPEG.FDCT.transform8(wide, precision: 8, into: $0)
+                            }
+                        }
+                        var mask: UInt64 = 0
+                        for z: Int in 0 ..< 64 {
+                            let index: Int = JPEG.zigzag[z]
+                            let numerator: UInt64 = .init(coefficients[index].magnitude)
+                                + .init(narrowed.addends[index])
+                            let magnitude: UInt64 =
+                                (numerator * .init(narrowed.multipliers[index])) >> 32
+                            let level: Int16 = coefficients[index] < 0
+                                ? -Int16(magnitude) : Int16(magnitude)
+                            if level != 0 {
+                                mask |= 1 << UInt64(z)
+                            }
+                            if expected[z + 1] != level {
+                                mismatches += 1
+                            }
+                        }
+                        if mask != expectedMask {
+                            mismatches += 1
+                        }
+                    }
+                    if actualMask != expectedMask {
+                        mismatches += 1
                     }
                     if actual != expected {
                         mismatches += 1
