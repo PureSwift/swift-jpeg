@@ -230,6 +230,48 @@ int main(void)
     check(memcmp(llPixels, pixels, (size_t)width * height * 3) == 0,
           "and reproduces the source pixels exactly");
 
+    /* The same samples in every layout a caller can ask for them in, the
+     * rows bottom-up as well, with room after each row that is not to be
+     * written to. And as gray, which of an image stored as color is the
+     * luma of its three components and was once the first of them. */
+    {
+        static const int layouts[] = { TJPF_BGR, TJPF_RGBA, TJPF_ARGB, TJPF_BGRX, TJPF_XBGR };
+        int misplaced = 0, spilled = 0;
+        for (int l = 0; l < 5; l++) for (int up = 0; up < 2; up++) {
+            int f = layouts[l], n = tjPixelSize[f], rowBytes = width * n + 5;
+            unsigned char *out = malloc((size_t)rowBytes * height);
+            memset(out, 0x5A, (size_t)rowBytes * height);
+            tj3Set(d, TJPARAM_BOTTOMUP, up);
+            if (tj3Decompress8(d, ll, llSize, out, rowBytes, f)) misplaced++;
+            for (int y = 0; y < height; y++) {
+                const unsigned char *row = out + (size_t)(up ? height - 1 - y : y) * rowBytes;
+                for (int x = 0; x < width; x++) {
+                    const unsigned char *want = pixels + ((size_t)y * width + x) * 3;
+                    const unsigned char *got = row + x * n;
+                    if (got[tjRedOffset[f]] != want[0] || got[tjGreenOffset[f]] != want[1] ||
+                        got[tjBlueOffset[f]] != want[2]) misplaced++;
+                    if (tjAlphaOffset[f] >= 0 && got[tjAlphaOffset[f]] != 0xFF) misplaced++;
+                }
+                for (int k = width * n; k < rowBytes; k++) if (row[k] != 0x5A) spilled++;
+            }
+            free(out);
+        }
+        tj3Set(d, TJPARAM_BOTTOMUP, 0);
+        check(misplaced == 0, "in every pixel layout, top-down and bottom-up");
+        check(spilled == 0, "writing nothing past the end of a row");
+
+        unsigned char *gray = malloc((size_t)width * height);
+        rc = tj3Decompress8(d, ll, llSize, gray, 0, TJPF_GRAY);
+        long off = 0;
+        for (long k = 0; k < (long)width * height; k++) {
+            long luma = (19595L * pixels[3 * k] + 38470L * pixels[3 * k + 1]
+                         + 7471L * pixels[3 * k + 2] + 32768) >> 16;
+            if (labs(luma - (long)gray[k]) > 0) off++;
+        }
+        check(rc == 0 && off == 0, "and as gray, which is its luma");
+        free(gray);
+    }
+
     /* All seven predictors must be exact. */
     int predictorFailures = 0;
     for (int psv = 1; psv <= 7; psv++) {
