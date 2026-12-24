@@ -402,12 +402,32 @@ static inline void transpose8_words(int16x8_t *r) {
 #undef JOIN
 }
 
-/* `a * j + b * k + c`, rounded to nearest `bits` places down, for words:
- * the widening multiplies make the sum in 32 bits and the rounding narrow
- * brings it back. `c` may be absent. */
+/* Eight sums rounded to nearest and brought back to words, as each pass
+ * drops its bits.
+ *
+ * The first pass drops 11, which a rounding narrow does in one step. The
+ * second drops 18, more than a narrowing shift can: it narrows by 16
+ * without rounding and then drops the last two with rounding, which is the
+ * same integer, since
+ *
+ *     floor((floor(x / 2^16) + 2) / 4)  ==  floor((x + 2^17) / 2^18)
+ *
+ * and what the 16 leave fits a word because the answer does. */
+static inline int16x8_t narrow_words(int32x4_t low, int32x4_t high, int second) {
+    if (second) {
+        return vrshrq_n_s16(
+            vshrn_high_n_s32(vshrn_n_s32(low, 16), high, 16),
+            CONST_BITS + PASS_BITS + SCALE_BITS - 16);
+    }
+    return vrshrn_high_n_s32(vrshrn_n_s32(low, CONST_BITS - PASS_BITS), high,
+                             CONST_BITS - PASS_BITS);
+}
+
+/* `a * j + b * k + c`, rounded and narrowed as its pass does: the widening
+ * multiplies make the sum in 32 bits. `c` may be absent. */
 static inline int16x8_t dot_words(int16x8_t a, int16_t j, int16x8_t b,
                                   int16_t k, const int32x4_t *c_low,
-                                  const int32x4_t *c_high, int bits) {
+                                  const int32x4_t *c_high, int second) {
     int32x4_t low = vmull_n_s16(vget_low_s16(a), j);
     int32x4_t high = vmull_high_n_s16(a, j);
     low = vmlal_n_s16(low, vget_low_s16(b), k);
@@ -416,9 +436,7 @@ static inline int16x8_t dot_words(int16x8_t a, int16_t j, int16x8_t b,
         low = vaddq_s32(low, *c_low);
         high = vaddq_s32(high, *c_high);
     }
-    const int32x4_t shift = vdupq_n_s32(-bits);
-    return vcombine_s16(vmovn_s32(vrshlq_s32(low, shift)),
-                        vmovn_s32(vrshlq_s32(high, shift)));
+    return narrow_words(low, high, second);
 }
 
 /* One 8-point forward transform across eight rows of words.
@@ -436,7 +454,7 @@ static inline int16x8_t dot_words(int16x8_t a, int16_t j, int16x8_t b,
  *
  * and likewise through the odd half. No product is rounded before its sum
  * is, so nothing differs but the order of exact additions. */
-static inline void fdct_pass_words(int16x8_t *d, int drop, int evenShift) {
+static inline void fdct_pass_words(int16x8_t *d, int second, int evenShift) {
     const int16x8_t s0 = vaddq_s16(d[0], d[7]);
     const int16x8_t a7 = vsubq_s16(d[0], d[7]);
     const int16x8_t s1 = vaddq_s16(d[1], d[6]);
@@ -458,9 +476,9 @@ static inline void fdct_pass_words(int16x8_t *d, int drop, int evenShift) {
     const int16x8_t r4 = vrshlq_s16(vsubq_s16(t10, t11), even);
 
     const int16x8_t r2 = dot_words(
-        t13, FIX_0_541196100 + FIX_0_765366865, t12, FIX_0_541196100, 0, 0, drop);
+        t13, FIX_0_541196100 + FIX_0_765366865, t12, FIX_0_541196100, 0, 0, second);
     const int16x8_t r6 = dot_words(
-        t13, FIX_0_541196100, t12, FIX_0_541196100 - FIX_1_847759065, 0, 0, drop);
+        t13, FIX_0_541196100, t12, FIX_0_541196100 - FIX_1_847759065, 0, 0, second);
 
     const int16x8_t z3 = vaddq_s16(a4, a6);
     const int16x8_t z4 = vaddq_s16(a5, a7);
@@ -474,15 +492,15 @@ static inline void fdct_pass_words(int16x8_t *d, int drop, int evenShift) {
     y4_high = vmlal_high_n_s16(y4_high, z4, FIX_1_175875602 - FIX_0_390180644);
 
     const int16x8_t r7 = dot_words(a4, FIX_0_298631336 - FIX_0_899976223, a7,
-                                   -FIX_0_899976223, &y3_low, &y3_high, drop);
+                                   -FIX_0_899976223, &y3_low, &y3_high, second);
     const int16x8_t r1 = dot_words(a4, -FIX_0_899976223, a7,
                                    FIX_1_501321110 - FIX_0_899976223, &y4_low,
-                                   &y4_high, drop);
+                                   &y4_high, second);
     const int16x8_t r5 = dot_words(a5, FIX_2_053119869 - FIX_2_562915447, a6,
-                                   -FIX_2_562915447, &y4_low, &y4_high, drop);
+                                   -FIX_2_562915447, &y4_low, &y4_high, second);
     const int16x8_t r3 = dot_words(a5, -FIX_2_562915447, a6,
                                    FIX_3_072711026 - FIX_2_562915447, &y3_low,
-                                   &y3_high, drop);
+                                   &y3_high, second);
 
     d[0] = r0; d[1] = r1; d[2] = r2; d[3] = r3;
     d[4] = r4; d[5] = r5; d[6] = r6; d[7] = r7;
@@ -492,19 +510,49 @@ uint64_t jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL sample
                                               ptrdiff_t stride,
                                               const uint16_t *JPEG_NONNULL reciprocals,
                                               int16_t *JPEG_NONNULL levels) {
-    const int16x8_t level = vdupq_n_s16(128);
-    int16x8_t d[8];
-    for (int i = 0; i < 8; i++) {
-        d[i] = vsubq_s16(
-            vreinterpretq_s16_u16(vmovl_u8(vld1_u8(samples + i * stride))),
-            level);
-    }
+    /* The first pass runs along the rows, so it wants the block by
+     * columns, and the bytes are cheaper to turn than the words they
+     * become: two rows to a register, exchanged by ones, by twos and then
+     * by fours. */
+    const uint8x16_t a = vcombine_u8(vld1_u8(samples), vld1_u8(samples + 4 * stride));
+    const uint8x16_t b =
+        vcombine_u8(vld1_u8(samples + stride), vld1_u8(samples + 5 * stride));
+    const uint8x16_t c =
+        vcombine_u8(vld1_u8(samples + 2 * stride), vld1_u8(samples + 6 * stride));
+    const uint8x16_t e =
+        vcombine_u8(vld1_u8(samples + 3 * stride), vld1_u8(samples + 7 * stride));
 
+    const uint16x8_t t0 = vreinterpretq_u16_u8(vtrn1q_u8(a, b));
+    const uint16x8_t t1 = vreinterpretq_u16_u8(vtrn2q_u8(a, b));
+    const uint16x8_t t2 = vreinterpretq_u16_u8(vtrn1q_u8(c, e));
+    const uint16x8_t t3 = vreinterpretq_u16_u8(vtrn2q_u8(c, e));
+
+    const uint32x4_t u0 = vreinterpretq_u32_u16(vtrn1q_u16(t0, t2));
+    const uint32x4_t u2 = vreinterpretq_u32_u16(vtrn2q_u16(t0, t2));
+    const uint32x4_t u1 = vreinterpretq_u32_u16(vtrn1q_u16(t1, t3));
+    const uint32x4_t u3 = vreinterpretq_u32_u16(vtrn2q_u16(t1, t3));
+
+    /* Columns 0 and 1, 4 and 5, 2 and 3, 6 and 7. */
+    const uint8x16_t c01 = vreinterpretq_u8_u32(vuzp1q_u32(u0, u1));
+    const uint8x16_t c45 = vreinterpretq_u8_u32(vuzp2q_u32(u0, u1));
+    const uint8x16_t c23 = vreinterpretq_u8_u32(vuzp1q_u32(u2, u3));
+    const uint8x16_t c67 = vreinterpretq_u8_u32(vuzp2q_u32(u2, u3));
+
+    /* Widened and brought about zero in the one subtraction. */
+    const uint8x16_t level = vdupq_n_u8(128);
+    int16x8_t d[8];
+    d[0] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(c01), vget_low_u8(level)));
+    d[1] = vreinterpretq_s16_u16(vsubl_high_u8(c01, level));
+    d[2] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(c23), vget_low_u8(level)));
+    d[3] = vreinterpretq_s16_u16(vsubl_high_u8(c23, level));
+    d[4] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(c45), vget_low_u8(level)));
+    d[5] = vreinterpretq_s16_u16(vsubl_high_u8(c45, level));
+    d[6] = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(c67), vget_low_u8(level)));
+    d[7] = vreinterpretq_s16_u16(vsubl_high_u8(c67, level));
+
+    fdct_pass_words(d, 0, PASS_BITS);
     transpose8_words(d);
-    fdct_pass_words(d, CONST_BITS - PASS_BITS, PASS_BITS);
-    transpose8_words(d);
-    fdct_pass_words(d, CONST_BITS + PASS_BITS + SCALE_BITS,
-                    -(PASS_BITS + SCALE_BITS));
+    fdct_pass_words(d, 1, -(PASS_BITS + SCALE_BITS));
 
     uint8x16x4_t front, back;
     for (int i = 0; i < 8; i++) {
@@ -528,19 +576,42 @@ uint64_t jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL sample
         }
     }
 
-    /* A bit for each word of a row, to add up into a byte of the mask. */
-    static const uint16_t weights[8] = {1, 2, 4, 8, 16, 32, 64, 128};
-    const uint16x8_t weight = vld1q_u16(weights);
-    uint64_t mask = 0;
+    /* Four of the eight rows of output draw on one half of the block
+     * alone — the first and fourth on its first four rows, the fifth and
+     * last on its last four — and take one lookup, not two. */
+    uint16x8_t rows[8];
     for (int i = 0; i < 8; i++) {
-        const uint16x8_t row = vreinterpretq_u16_u8(
-            vorrq_u8(vqtbl4q_u8(front, vld1q_u8(zigzag_low[i])),
-                     vqtbl4q_u8(back, vld1q_u8(zigzag_high[i]))));
-        vst1q_u16((uint16_t *)(levels + i * 8), row);
-        mask |= (uint64_t)vaddvq_u16(vandq_u16(vtstq_u16(row, row), weight))
-                << (8 * i);
+        uint8x16_t row;
+        if (i == 0 || i == 3) {
+            row = vqtbl4q_u8(front, vld1q_u8(zigzag_low[i]));
+        } else if (i == 4 || i == 7) {
+            row = vqtbl4q_u8(back, vld1q_u8(zigzag_high[i]));
+        } else {
+            row = vorrq_u8(vqtbl4q_u8(front, vld1q_u8(zigzag_low[i])),
+                           vqtbl4q_u8(back, vld1q_u8(zigzag_high[i])));
+        }
+        rows[i] = vreinterpretq_u16_u8(row);
+        vst1q_u16((uint16_t *)(levels + i * 8), rows[i]);
     }
-    return mask;
+
+    /* The mask. Each level that is not zero becomes a byte holding the bit
+     * of its place in its row, two rows to a register; adding neighbours
+     * three times over then leaves each row's eight bits in one byte, and
+     * the eight bytes in order in half a register. */
+    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128,
+                                        1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t weight = vld1q_u8(weights);
+    uint8x16_t marks[4];
+    for (int i = 0; i < 4; i++) {
+        marks[i] = vandq_u8(
+            vuzp1q_u8(
+                vreinterpretq_u8_u16(vtstq_u16(rows[2 * i], rows[2 * i])),
+                vreinterpretq_u8_u16(vtstq_u16(rows[2 * i + 1], rows[2 * i + 1]))),
+            weight);
+    }
+    const uint8x16_t fours =
+        vpaddq_u8(vpaddq_u8(marks[0], marks[1]), vpaddq_u8(marks[2], marks[3]));
+    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(fours, fours)), 0);
 }
 
 #else
