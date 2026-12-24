@@ -513,16 +513,28 @@ extension JPEG.Data.Lossless {
             return
         }
 
-        let samples: UnsafeMutablePointer<UInt16> = .allocate(capacity: count * area)
-        defer {
-            samples.deallocate()
+        // Into an array, which is kept if it is the whole image: see
+        // `whole`. Nothing of it is counted as written unless every row
+        // was, and then every sample has been.
+        self.whole = nil
+        var y: Int = 0
+        var failure: JPEG.Failure? = nil
+        var samples: [UInt16] = .init(unsafeUninitializedCapacity: count * area) {
+            (buffer: inout UnsafeMutableBufferPointer<UInt16>, initialized: inout Int) in
+            do throws(JPEG.Failure) {
+                y = try JPEG.LosslessRows.decode(
+                    ecs, into: buffer.baseAddress!, count: count, pitch: pitch, rows: rows,
+                    selected: selected, decoders: decoders, midpoint: midpoint,
+                    restartInterval: restartInterval
+                )
+            } catch {
+                failure = error
+            }
+            initialized = failure == nil && y == rows ? count * area : 0
         }
-
-        let y: Int = try JPEG.LosslessRows.decode(
-            ecs, into: samples, count: count, pitch: pitch, rows: rows,
-            selected: selected, decoders: decoders, midpoint: midpoint,
-            restartInterval: restartInterval
-        )
+        if let failure: JPEG.Failure = failure {
+            throw failure
+        }
 
         guard y == rows else {
             throw .decoding(.truncatedEntropyCodedSegment(
@@ -530,21 +542,52 @@ extension JPEG.Data.Lossless {
             ))
         }
 
-        for (component, plane): (Int, Int) in planes.enumerated() {
+        // The bits a point transform took off are put back as zeros, once,
+        // where the samples lie.
+        if transform > 0 {
+            samples.withUnsafeMutableBufferPointer {
+                for index: Int in $0.indices {
+                    $0[index] &<<= UInt16(truncatingIfNeeded: transform)
+                }
+            }
+        }
+
+        samples.withUnsafeBufferPointer { (samples: UnsafeBufferPointer<UInt16>) in
+        for (component, plane): (Int, Int) in self.hollow ? [] : .init(planes.enumerated()) {
             let width: Int = self.planes[plane].size.x
-            let source: UnsafeMutablePointer<UInt16> = samples + component
+            let source: UnsafePointer<UInt16> = samples.baseAddress! + component
             self.planes[plane].withUnsafeMutableSamples {
                 (out: UnsafeMutableBufferPointer<UInt16>) in
                 let out: UnsafeMutablePointer<UInt16> = out.baseAddress!
                 for y: Int in 0 ..< rows {
-                    let from: UnsafeMutablePointer<UInt16> = source + y * pitch * count
+                    let from: UnsafePointer<UInt16> = source + y * pitch * count
                     let to: UnsafeMutablePointer<UInt16> = out + y * width
                     for x: Int in 0 ..< pitch {
-                        to[x] = from[x &* count] &<< UInt16(truncatingIfNeeded: transform)
+                        to[x] = from[x &* count]
                     }
                 }
             }
         }
+        }
+
+        // The whole image, if the scan was of every component in the
+        // frame's order and each has a sample for every pixel.
+        if Self.isWhole(self.layout, planes: planes, units: units) {
+            self.whole = samples
+        }
+    }
+
+    /// Whether a scan is of the whole image, a pixel after a pixel: every
+    /// component, in the frame's order, each with a sample for every pixel
+    /// and none besides.
+    static func isWhole(
+        _ layout: JPEG.Layout<Format>,
+        planes: [Int],
+        units: (x: Int, y: Int)
+    ) -> Bool {
+        planes == .init(layout.planes.indices)
+            && units.x == layout.width && units.y == layout.height
+            && layout.planes.allSatisfy { $0.sampling.x == 1 && $0.sampling.y == 1 }
     }
 
     /// Codes a scan a row at a time, with tables built from it.
