@@ -1369,9 +1369,16 @@ extension JPEG.BandEncoder {
     ) throws(JPEG.Failure) -> Bool where Destination: JPEG.Bytestream.Destination {
         typealias Spectral = JPEG.Data.Spectral<JPEG.Common>
 
-        guard Self.isEnabled, !format.isGray,
-            !options.progressive, !options.arithmetic, !options.optimizeHuffman
-        else {
+        guard Self.isEnabled, !format.isGray, !options.arithmetic else {
+            return false
+        }
+        if options.progressive {
+            return try Self.encode(
+                progressive: pixels, width: width, height: height, stride: stride,
+                format: format, metadata: metadata, options: options, stream: &stream
+            )
+        }
+        guard !options.optimizeHuffman else {
             return false
         }
         let luma: Int
