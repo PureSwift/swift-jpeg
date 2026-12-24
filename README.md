@@ -302,27 +302,24 @@ one sample a pixel and asked for one back:
 Before these had band paths the baseline row read, on a desktop machine, 0.35,
 0.22, 1.12 and 0.41.
 
-That is the common case and not every case. It covers eight-bit images, baseline
-or progressive, gray or three-component at 4:4:4, 4:2:2 or 4:2:0, which go
-through the band-at-a-time paths described below. Arithmetic-coded, lossless and
-wider-sample images, the rarer samplings, and baseline files with Huffman tables
-built for the image go through the general tiers, which are what the rest of
-this section mostly describes.
+Those are eight-bit files coded with the Huffman tables of the standard's
+annex. Files coded otherwise are measured by a second program,
+`Conformance/benchmark3.c`, since the 2.x API cannot ask for them: baseline
+files with Huffman tables built for the image, arithmetic-coded files,
+twelve-bit files and lossless ones. The job builds libjpeg-turbo 3.1.3 with its
+SIMD to run it against. From one run:
 
-Those are measured too, by a second program, `Conformance/benchmark3.c`, since
-the 2.x API cannot ask for them. The job builds libjpeg-turbo 3.1.3 with its
-SIMD to run it against. From the same run:
+| | optimized | arithmetic | arithmetic, progressive | 12-bit | 12-bit, progressive | lossless | lossless, 16-bit |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| x86_64 decode | 1.11 | 1.02 | 1.05 | 1.14 | 1.11 | 1.24 | 1.14 |
+| x86_64 encode | 2.00 | 1.03 | 1.21 | 1.78 | 1.47 | 1.34 | 1.32 |
+| aarch64 decode | 0.94 | 0.93 | 0.95 | 1.06 | 0.98 | 1.24 | 1.10 |
+| aarch64 encode | 1.60 | 0.93 | 1.01 | 1.19 | 1.66 | 1.14 | 1.19 |
 
-| | arithmetic | arithmetic, progressive | 12-bit | 12-bit, progressive | lossless | lossless, 16-bit |
-| --- | --- | --- | --- | --- | --- | --- |
-| x86_64 decode | 0.61 | 0.50 | 0.86 | 0.49 | 0.24 | 0.28 |
-| x86_64 encode | 0.63 | 0.71 | 0.68 | 0.42 | 0.18 | 0.19 |
-| aarch64 decode | 0.48 | 0.39 | 0.64 | 0.39 | 0.22 | 0.25 |
-| aarch64 encode | 0.49 | 0.57 | 0.46 | 0.44 | 0.12 | 0.13 |
-
-Nothing has been done for these but measure them, and the floor file holds them
-where they are so that they do not slip. The lossless coder is the furthest
-off: it spends several hundred instructions on a sample.
+When these were first measured they read from 0.12, for a lossless encode on
+aarch64, to 0.86. The floor file holds each of them at 0.90 or above now, as it holds
+the rest. What is left to the general tiers, which the rest of this section
+mostly describes, is the rarer samplings and component counts.
 
 It started somewhere else. The first measurement of this library through the C
 ABI was 310× slower than libjpeg-turbo, and the first round of work brought
