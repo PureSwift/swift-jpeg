@@ -291,6 +291,36 @@ extension JPEG.Table.Quantization {
             return (multipliers, addends)
         }
 
+        /// The narrowed table as 192 sixteen-bit values — each multiplier's
+        /// high half, then each one's low half, then the addends — or nil
+        /// if it does not narrow or an addend is too large.
+        ///
+        /// The form a kernel wants when its coefficients fit sixteen bits,
+        /// which those of eight-bit samples do: it can then keep sixteen to
+        /// a register, and take the product a half at a time. With `n` the
+        /// magnitude plus the addend, under `2^16`, and the multiplier
+        /// `h * 2^16 + l`,
+        ///
+        ///     (n * multiplier) >> 32  ==  (n * h + ((n * l) >> 16)) >> 16
+        ///
+        /// exactly, because the low sixteen bits of `n * l` are below
+        /// anything the outer shift keeps.
+        var halved: [UInt16]? {
+            guard let narrowed: (multipliers: [UInt32], addends: [UInt32]) = self.narrowed else {
+                return nil
+            }
+            var halves: [UInt16] = .init(repeating: 0, count: 192)
+            for z: Int in 0 ..< 64 {
+                guard narrowed.addends[z] < 0x8000 else {
+                    return nil
+                }
+                halves[z] = .init(narrowed.multipliers[z] >> 16)
+                halves[64 + z] = .init(truncatingIfNeeded: narrowed.multipliers[z])
+                halves[128 + z] = .init(narrowed.addends[z])
+            }
+            return halves
+        }
+
         /// Runs `body` on the 64 entries, without a bounds check per access.
         func withUnsafeEntries<T>(_ body: (UnsafeBufferPointer<Entry>) -> T) -> T {
             self.entries.withUnsafeBufferPointer(body)
