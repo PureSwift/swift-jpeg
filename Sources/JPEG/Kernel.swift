@@ -502,6 +502,108 @@ extension JPEG.Kernel {
         }
     }
 
+    /// Converts a row of pixels to eight-bit Y, Cb and Cr, each in its own
+    /// run.
+    ///
+    /// The eight-bit form of ``PlanarForwardColorTransform``. Exactly
+    /// `count` pixels are read, and exactly `count` bytes written to each
+    /// run.
+    public typealias ForwardColorTransformBytes = @convention(c) (
+        _ pixels: UnsafePointer<UInt8>,
+        _ size: Int32,
+        _ red: Int32,
+        _ green: Int32,
+        _ blue: Int32,
+        _ count: Int,
+        _ y: UnsafeMutablePointer<UInt8>,
+        _ cb: UnsafeMutablePointer<UInt8>,
+        _ cr: UnsafeMutablePointer<UInt8>
+    ) -> Void
+
+    /// Averages two rows of eight-bit samples in twos: each output is the
+    /// mean of a two by two box, rounded half up.
+    ///
+    /// The eight-bit form of ``BoxPairs``. It reads `2 * count` samples of
+    /// each row and writes `count`.
+    public typealias BoxPairsBytes = @convention(c) (
+        _ above: UnsafePointer<UInt8>,
+        _ below: UnsafePointer<UInt8>,
+        _ count: Int,
+        _ out: UnsafeMutablePointer<UInt8>
+    ) -> Void
+
+    /// Forward-transforms a block of eight-bit samples and quantizes it.
+    ///
+    /// The eight-bit form of ``ForwardTransformQuantize``: eight rows of
+    /// eight bytes, `stride` apart, and the multipliers and addends of a
+    /// narrowed reciprocal table.
+    public typealias ForwardTransformQuantizeBytes = @convention(c) (
+        _ samples: UnsafePointer<UInt8>,
+        _ stride: Int,
+        _ multipliers: UnsafePointer<UInt32>,
+        _ addends: UnsafePointer<UInt32>,
+        _ levels: UnsafeMutablePointer<Int16>
+    ) -> Void
+
+    public nonisolated(unsafe)
+    static var forwardColorTransformBytes: ForwardColorTransformBytes =
+        Self.portableForwardColorBytes
+
+    public nonisolated(unsafe)
+    static var boxPairsBytes: BoxPairsBytes = Self.portableBoxPairsBytes
+
+    public nonisolated(unsafe)
+    static var forwardTransformQuantizeBytes: ForwardTransformQuantizeBytes =
+        Self.portableForwardQuantizeBytes
+
+    private static let portableForwardColorBytes: ForwardColorTransformBytes = {
+        pixels, size, red, green, blue, count, y, cb, cr in
+        let size: Int = .init(size)
+        let red: Int = .init(red)
+        let green: Int = .init(green)
+        let blue: Int = .init(blue)
+        for i: Int in 0 ..< count {
+            let pixel: UnsafePointer<UInt8> = pixels + i * size
+            let color: JPEG.YCbCr = .init(.init(pixel[red], pixel[green], pixel[blue]))
+            y[i] = color.y
+            cb[i] = color.cb
+            cr[i] = color.cr
+        }
+    }
+
+    private static let portableBoxPairsBytes: BoxPairsBytes = { above, below, count, out in
+        for i: Int in 0 ..< count {
+            let total: Int32 = .init(above[2 * i]) + .init(above[2 * i + 1])
+                + .init(below[2 * i]) + .init(below[2 * i + 1])
+            out[i] = .init(truncatingIfNeeded: (total + 2) >> 2)
+        }
+    }
+
+    private static let portableForwardQuantizeBytes: ForwardTransformQuantizeBytes = {
+        samples, stride, multipliers, addends, levels in
+        withUnsafeTemporaryAllocation(of: UInt16.self, capacity: 64) { wide in
+            withUnsafeTemporaryAllocation(of: Int32.self, capacity: 64) { coefficients in
+                for y: Int in 0 ..< 8 {
+                    let row: UnsafePointer<UInt8> = samples + y * stride
+                    for x: Int in 0 ..< 8 {
+                        wide[y << 3 | x] = .init(row[x])
+                    }
+                }
+                JPEG.FDCT.transform8(.init(wide), precision: 8, into: coefficients)
+                // The reciprocal quantizer of `FDCT.quantize(_:by:into:)`,
+                // with the shift its narrowed table implies.
+                for z: Int in 0 ..< 64 {
+                    let coefficient: Int32 = coefficients[z]
+                    let numerator: UInt64 = .init(coefficient.magnitude) &+ .init(addends[z])
+                    let magnitude: UInt64 = (numerator &* .init(multipliers[z])) &>> 32
+                    levels[z] = .init(
+                        truncatingIfNeeded: coefficient < 0 ? -Int64(magnitude) : .init(magnitude)
+                    )
+                }
+            }
+        }
+    }
+
     public static func reset() {
         Self.inverseTransform = Self.portableInverse
         Self.forwardTransform = Self.portableForward
@@ -517,6 +619,9 @@ extension JPEG.Kernel {
         Self.inverseTransformBytes = Self.portableInverseBytes
         Self.upsamplePairsBytes = Self.portableUpsamplePairsBytes
         Self.colorTransformBytes = Self.portableColorBytes
+        Self.forwardColorTransformBytes = Self.portableForwardColorBytes
+        Self.boxPairsBytes = Self.portableBoxPairsBytes
+        Self.forwardTransformQuantizeBytes = Self.portableForwardQuantizeBytes
         Self.description = "portable"
     }
 }
