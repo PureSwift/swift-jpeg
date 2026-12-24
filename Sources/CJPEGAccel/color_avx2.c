@@ -629,3 +629,224 @@ void jpeg_accel_ycc_rows_to_rgb_avx2(const uint8_t *y, const uint8_t *cb,
     ycc_rows_to_rgb_scalar(y + done, cb + done, cr + done, count - done,
                            rgb + 3 * done);
 }
+
+/* Pixels to eight-bit Y, Cb and Cr, each in its own run: sixteen pixels an
+ * iteration, the sums in 32-bit lanes formed by the multiply-and-add.
+ *
+ * The multiply-and-add takes signed words, and three of the nine
+ * coefficients are not: green's weight in luma is 38470, and blue's in Cb
+ * and red's in Cr are 32768. Green's is halved and added twice, once in a
+ * pair with red and once with blue; the other two are a shift.
+ *
+ *     Y  = (19595 R + 19235 G) + (19235 G + 7471 B)            + half >> 16
+ *     Cb = (-11059 R - 21709 G) + (B << 15)                    + half >> 16, + 128
+ *     Cr = (-27439 G - 5329 B)  + (R << 15)                    + half >> 16, + 128
+ *
+ * No sum leaves 32 bits and none is rounded before the last shift, so these
+ * are the definition's integers.
+ *
+ * A pixel of three or four bytes is taken apart with byte shuffles whose
+ * masks are worked out from the layout on entry: sixteen pixels are three
+ * or four registers of sixteen bytes, and each channel is gathered from
+ * all of them. */
+static void rgb_rows_to_ycc_scalar(const uint8_t *pixels, int32_t size,
+                                   int32_t red, int32_t green, int32_t blue,
+                                   ptrdiff_t count, uint8_t *y, uint8_t *cb,
+                                   uint8_t *cr) {
+    for (ptrdiff_t i = 0; i < count; ++i) {
+        const int32_t r = pixels[i * size + red];
+        const int32_t g = pixels[i * size + green];
+        const int32_t b = pixels[i * size + blue];
+        const int32_t luma = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+        const int32_t u =
+            ((-11059 * r - 21709 * g + 32768 * b + 32768) >> 16) + 128;
+        const int32_t v =
+            ((32768 * r - 27439 * g - 5329 * b + 32768) >> 16) + 128;
+        y[i] = (uint8_t)(luma < 0 ? 0 : luma > 255 ? 255 : luma);
+        cb[i] = (uint8_t)(u < 0 ? 0 : u > 255 ? 255 : u);
+        cr[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+
+/* For one channel of sixteen pixels of `size` bytes: which byte of which of
+ * the `size` registers each comes from. */
+static void gather_masks(int32_t size, int32_t offset, char masks[4][16]) {
+    for (int k = 0; k < 4; k++) {
+        for (int j = 0; j < 16; j++) {
+            masks[k][j] = N;
+        }
+    }
+    for (int j = 0; j < 16; j++) {
+        const int at = offset + j * size;
+        masks[at >> 4][j] = (char)(at & 15);
+    }
+}
+
+TARGET_AVX2 static inline __m256i gather16(const __m128i *source, int32_t size,
+                                           const __m128i *masks) {
+    __m128i bytes = _mm_or_si128(
+        _mm_or_si128(_mm_shuffle_epi8(source[0], masks[0]),
+                     _mm_shuffle_epi8(source[1], masks[1])),
+        _mm_shuffle_epi8(source[2], masks[2]));
+    if (size == 4) {
+        bytes = _mm_or_si128(bytes, _mm_shuffle_epi8(source[3], masks[3]));
+    }
+    return _mm256_cvtepu8_epi16(bytes);
+}
+
+/* Two halves of 32-bit sums to sixteen bytes in order, with `bias` added to
+ * the words between. */
+TARGET_AVX2 static inline __m128i narrow32(__m256i low, __m256i high,
+                                           __m256i bias) {
+    const __m256i words = _mm256_add_epi16(
+        _mm256_packs_epi32(_mm256_srai_epi32(low, 16),
+                           _mm256_srai_epi32(high, 16)),
+        bias);
+    return _mm256_castsi256_si128(
+        _mm256_permute4x64_epi64(_mm256_packus_epi16(words, words), 0xD8));
+}
+
+TARGET_AVX2 static void rgb_rows_to_ycc_vector(const uint8_t *pixels,
+                                               int32_t size, int32_t red,
+                                               int32_t green, int32_t blue,
+                                               ptrdiff_t count, uint8_t *y,
+                                               uint8_t *cb, uint8_t *cr) {
+    char raw[4][16];
+    __m128i redMasks[4], greenMasks[4], blueMasks[4];
+    gather_masks(size, red, raw);
+    for (int k = 0; k < 4; k++) {
+        redMasks[k] = _mm_loadu_si128((const __m128i *)raw[k]);
+    }
+    gather_masks(size, green, raw);
+    for (int k = 0; k < 4; k++) {
+        greenMasks[k] = _mm_loadu_si128((const __m128i *)raw[k]);
+    }
+    gather_masks(size, blue, raw);
+    for (int k = 0; k < 4; k++) {
+        blueMasks[k] = _mm_loadu_si128((const __m128i *)raw[k]);
+    }
+
+#define PAIR(first, second) \
+    _mm256_set1_epi32((int)(((uint32_t)(uint16_t)(second) << 16) \
+                            | (uint16_t)(first)))
+    const __m256i lumaRG = PAIR(19595, 19235);
+    const __m256i lumaGB = PAIR(19235, 7471);
+    const __m256i cbRG = PAIR(-11059, -21709);
+    const __m256i crGB = PAIR(-27439, -5329);
+#undef PAIR
+    const __m256i half = _mm256_set1_epi32(32768);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i bias = _mm256_set1_epi16(128);
+
+    for (ptrdiff_t i = 0; i < count; i += 16) {
+        const uint8_t *p = pixels + i * size;
+        __m128i source[4];
+        source[0] = _mm_loadu_si128((const __m128i *)p);
+        source[1] = _mm_loadu_si128((const __m128i *)(p + 16));
+        source[2] = _mm_loadu_si128((const __m128i *)(p + 32));
+        source[3] = size == 4 ? _mm_loadu_si128((const __m128i *)(p + 48))
+                              : _mm_setzero_si128();
+        const __m256i r = gather16(source, size, redMasks);
+        const __m256i g = gather16(source, size, greenMasks);
+        const __m256i b = gather16(source, size, blueMasks);
+
+        /* Each unpack splits the two halves of the register the same way,
+         * and the pack in `narrow32` joins them again in order. */
+        const __m256i rgLow = _mm256_unpacklo_epi16(r, g);
+        const __m256i rgHigh = _mm256_unpackhi_epi16(r, g);
+        const __m256i gbLow = _mm256_unpacklo_epi16(g, b);
+        const __m256i gbHigh = _mm256_unpackhi_epi16(g, b);
+        const __m256i rLow = _mm256_unpacklo_epi16(r, zero);
+        const __m256i rHigh = _mm256_unpackhi_epi16(r, zero);
+        const __m256i bLow = _mm256_unpacklo_epi16(b, zero);
+        const __m256i bHigh = _mm256_unpackhi_epi16(b, zero);
+
+        const __m256i lumaLow = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_madd_epi16(rgLow, lumaRG),
+                             _mm256_madd_epi16(gbLow, lumaGB)),
+            half);
+        const __m256i lumaHigh = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_madd_epi16(rgHigh, lumaRG),
+                             _mm256_madd_epi16(gbHigh, lumaGB)),
+            half);
+        const __m256i cbLow = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_madd_epi16(rgLow, cbRG),
+                             _mm256_slli_epi32(bLow, 15)),
+            half);
+        const __m256i cbHigh = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_madd_epi16(rgHigh, cbRG),
+                             _mm256_slli_epi32(bHigh, 15)),
+            half);
+        const __m256i crLow = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_madd_epi16(gbLow, crGB),
+                             _mm256_slli_epi32(rLow, 15)),
+            half);
+        const __m256i crHigh = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_madd_epi16(gbHigh, crGB),
+                             _mm256_slli_epi32(rHigh, 15)),
+            half);
+
+        _mm_storeu_si128((__m128i *)(y + i), narrow32(lumaLow, lumaHigh, zero));
+        _mm_storeu_si128((__m128i *)(cb + i), narrow32(cbLow, cbHigh, bias));
+        _mm_storeu_si128((__m128i *)(cr + i), narrow32(crLow, crHigh, bias));
+    }
+}
+
+/* Two rows of bytes averaged in two by two boxes, sixteen outputs an
+ * iteration. The unsigned-by-signed multiply-and-add with a weight of one
+ * sums each horizontal pair into a word. */
+TARGET_AVX2 static void box_pairs_bytes_vector(const uint8_t *above,
+                                               const uint8_t *below,
+                                               ptrdiff_t count, uint8_t *out) {
+    const __m256i ones = _mm256_set1_epi8(1);
+    const __m256i two = _mm256_set1_epi16(2);
+    for (ptrdiff_t i = 0; i < count; i += 16) {
+        const __m256i a = _mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i *)(above + 2 * i)), ones);
+        const __m256i b = _mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i *)(below + 2 * i)), ones);
+        const __m256i mean = _mm256_srli_epi16(
+            _mm256_add_epi16(_mm256_add_epi16(a, b), two), 2);
+        _mm_storeu_si128(
+            (__m128i *)(out + i),
+            _mm256_castsi256_si128(_mm256_permute4x64_epi64(
+                _mm256_packus_epi16(mean, mean), 0xD8)));
+    }
+}
+
+#endif
+
+void jpeg_accel_rgb_rows_to_ycc_avx2(const uint8_t *pixels, int32_t size,
+                                     int32_t red, int32_t green, int32_t blue,
+                                     ptrdiff_t count, uint8_t *y, uint8_t *cb,
+                                     uint8_t *cr) {
+    ptrdiff_t done = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    if (size == 3 || size == 4) {
+        done = count & ~(ptrdiff_t)15;
+        if (done > 0) {
+            rgb_rows_to_ycc_vector(pixels, size, red, green, blue, done, y, cb,
+                                   cr);
+        }
+    }
+#endif
+    rgb_rows_to_ycc_scalar(pixels + done * size, size, red, green, blue,
+                           count - done, y + done, cb + done, cr + done);
+}
+
+void jpeg_accel_box_pairs_bytes_avx2(const uint8_t *above, const uint8_t *below,
+                                     ptrdiff_t count, uint8_t *out) {
+    ptrdiff_t done = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    done = count & ~(ptrdiff_t)15;
+    if (done > 0) {
+        box_pairs_bytes_vector(above, below, done, out);
+    }
+#endif
+    for (ptrdiff_t i = done; i < count; ++i) {
+        out[i] = (uint8_t)((above[2 * i] + above[2 * i + 1] + below[2 * i]
+                            + below[2 * i + 1] + 2) >> 2);
+    }
+}
