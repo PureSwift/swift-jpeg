@@ -175,6 +175,25 @@ extension JPEG.Data.SpectralPlane {
         0 ..< self.blocks.x ~= x && 0 ..< self.blocks.y ~= y
     }
 
+    /// Runs `body` on every coefficient of the plane, in place: block after
+    /// block, row after row of them.
+    mutating func withMutableLevels<T>(
+        _ body: (UnsafeMutableBufferPointer<Int16>) -> T
+    ) -> T {
+        self.buffer.withUnsafeMutableBufferPointer {
+            body($0)
+        }
+    }
+
+    /// Runs `body` on every coefficient of the plane, to read.
+    func withLevels<T, E>(
+        _ body: (UnsafeBufferPointer<Int16>) throws(E) -> T
+    ) throws(E) -> T {
+        try self.buffer.withUnsafeBufferPointer { (buffer) throws(E) in
+            try body(buffer)
+        }
+    }
+
     /// Runs `body` on one row of blocks, in place.
     ///
     /// Block-major storage makes a row contiguous: all 64 coefficients of the
