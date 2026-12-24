@@ -88,42 +88,74 @@ extension Instance {
                 repeating: 0, count: .init(width) * .init(height) * planes
             )
 
+            // A row at a time. Color conversion is defined on 8-bit values,
+            // so wider samples are narrowed for the conversion and the
+            // result widened back, which costs precision in the chroma
+            // channels and none in luma. Narrowed, a row is bytes, and goes
+            // through the kernel that converts bytes: this was once a
+            // conversion a pixel at a time, by a function called for each.
+            //
+            // It was also a write of three samples a pixel into room for
+            // one, when the pixels had colour and no chroma was wanted, and
+            // the last pixel's went past the end.
+            let across: Int = .init(width)
+            let shift: UInt16 = .init(precision - 8)
+            let convert: JPEG.Kernel.ForwardColorTransformBytes =
+                JPEG.Kernel.forwardColorTransformBytes
+            let scratch: UnsafeMutablePointer<UInt8> = .allocate(capacity: 6 * across)
+            defer {
+                scratch.deallocate()
+            }
+            let packed: UnsafeMutablePointer<UInt8> = scratch
+            let luma: UnsafeMutablePointer<UInt8> = scratch + 3 * across
+            let blueness: UnsafeMutablePointer<UInt8> = luma + across
+            let redness: UnsafeMutablePointer<UInt8> = blueness + across
+
+            values.withUnsafeMutableBufferPointer { (values: inout UnsafeMutableBufferPointer<UInt16>) in
+            let values: UnsafeMutablePointer<UInt16> = values.baseAddress!
             for y: Int in 0 ..< Int(height) {
                 let row: UnsafePointer<Sample> = srcBuf + y * stride
-                for x: Int in 0 ..< Int(width) {
-                    let pixel: UnsafePointer<Sample> = row + x * format.size
+                let out: UnsafeMutablePointer<UInt16> = values + y * across * planes
 
-                    // Color conversion is defined on 8-bit values, so wider
-                    // samples are narrowed for the conversion and the result
-                    // widened back. That costs precision in the chroma channels
-                    // and none in luma, which is the same trade every 12-bit
-                    // encoder makes.
-                    if format.isGray {
-                        values[(y * .init(width) + x) * planes] =
-                            Swift.min(sample(pixel[0]), ceiling)
-                        continue
-                    } else if lossless {
-                        // Channels pass through untouched, which is what makes
-                        // the round trip exact.
-                        let base: Int = (y * .init(width) + x) * planes
-                        values[base] = Swift.min(sample(pixel[format.red]), ceiling)
-                        values[base + 1] = Swift.min(sample(pixel[format.green]), ceiling)
-                        values[base + 2] = Swift.min(sample(pixel[format.blue]), ceiling)
-                    } else {
-                        let shift: Int = precision - 8
-                        let color: JPEG.YCbCr = .init(
-                            .init(
-                                .init(truncatingIfNeeded: sample(pixel[format.red]) >> UInt16(shift)),
-                                .init(truncatingIfNeeded: sample(pixel[format.green]) >> UInt16(shift)),
-                                .init(truncatingIfNeeded: sample(pixel[format.blue]) >> UInt16(shift))
-                            )
-                        )
-                        let base: Int = (y * .init(width) + x) * planes
-                        values[base] = .init(color.y) << UInt16(shift)
-                        values[base + 1] = .init(color.cb) << UInt16(shift)
-                        values[base + 2] = .init(color.cr) << UInt16(shift)
+                if format.isGray {
+                    for x: Int in 0 ..< across {
+                        out[x] = Swift.min(sample(row[x * format.size]), ceiling)
+                    }
+                    continue
+                }
+                if lossless, !gray {
+                    // Channels pass through untouched, which is what makes
+                    // the round trip exact.
+                    for x: Int in 0 ..< across {
+                        let pixel: UnsafePointer<Sample> = row + x * format.size
+                        out[3 * x] = Swift.min(sample(pixel[format.red]), ceiling)
+                        out[3 * x + 1] = Swift.min(sample(pixel[format.green]), ceiling)
+                        out[3 * x + 2] = Swift.min(sample(pixel[format.blue]), ceiling)
+                    }
+                    continue
+                }
+
+                for x: Int in 0 ..< across {
+                    let pixel: UnsafePointer<Sample> = row + x * format.size
+                    packed[3 * x] = .init(truncatingIfNeeded: sample(pixel[format.red]) >> shift)
+                    packed[3 * x + 1] =
+                        .init(truncatingIfNeeded: sample(pixel[format.green]) >> shift)
+                    packed[3 * x + 2] =
+                        .init(truncatingIfNeeded: sample(pixel[format.blue]) >> shift)
+                }
+                convert(packed, 3, 0, 1, 2, across, luma, blueness, redness)
+                if gray {
+                    for x: Int in 0 ..< across {
+                        out[x] = .init(luma[x]) << shift
+                    }
+                } else {
+                    for x: Int in 0 ..< across {
+                        out[3 * x] = .init(luma[x]) << shift
+                        out[3 * x + 1] = .init(blueness[x]) << shift
+                        out[3 * x + 2] = .init(redness[x]) << shift
                     }
                 }
+            }
             }
 
             var encoded: [UInt8] = []
@@ -206,9 +238,8 @@ extension Instance {
             // does not change from one pixel to the next is found once.
             // `image[x:y:_]` says the same thing and costs a call into
             // another module for every sample, a generic one, which has to
-            // look up what type it is being called on each time: that was
-            // most of the time this function took.
-            let shift: Int = precision - 8
+            // look up what type it is being called on each time.
+            let shift: UInt16 = .init(precision - 8)
             let width: Int = image.width
             let planes: Int = image.stride
             let stored: Bool
@@ -218,44 +249,72 @@ extension Instance {
                 stored = false
             }
             let opaque: Sample = store(UInt16((1 << precision) - 1))
+            // Y, Cb and Cr are converted a row at a time, narrowed to the
+            // bytes the conversion is defined on, by the kernel that
+            // converts bytes.
+            let convert: JPEG.Kernel.ColorTransformBytes = JPEG.Kernel.colorTransformBytes
+            let scratch: UnsafeMutablePointer<UInt8> = .allocate(capacity: 6 * width)
+            defer {
+                scratch.deallocate()
+            }
+            let luma: UnsafeMutablePointer<UInt8> = scratch
+            let blueness: UnsafeMutablePointer<UInt8> = luma + width
+            let redness: UnsafeMutablePointer<UInt8> = blueness + width
+            let packed: UnsafeMutablePointer<UInt8> = redness + width
+
             image.values.withUnsafeBufferPointer { (values: UnsafeBufferPointer<UInt16>) in
+            guard let values: UnsafePointer<UInt16> = values.baseAddress else {
+                return
+            }
             for y: Int in 0 ..< image.height {
                 let row: UnsafeMutablePointer<Sample> = dstBuf + y * stride
-                for x: Int in 0 ..< width {
-                    let pixel: UnsafeMutablePointer<Sample> = row + x * format.size
-                    let base: Int = (y * width + x) * planes
+                let from: UnsafePointer<UInt16> = values + y * width * planes
 
-                    if format.isGray {
-                        pixel[0] = store(values[base])
-                        continue
+                if format.isGray {
+                    for x: Int in 0 ..< width {
+                        row[x * format.size] = store(from[x * planes])
                     }
+                    continue
+                }
 
-                    if stored {
-                        // Stored as RGB, so the samples are already what the
-                        // caller wants at full width — no narrowing, no
-                        // transform, nothing lost.
-                        pixel[format.red] = store(values[base])
-                        pixel[format.green] = store(values[base + 1])
-                        pixel[format.blue] = store(values[base + 2])
-                        if let alpha: Int = format.alpha {
-                            pixel[alpha] = opaque
-                        }
-                        continue
+                if stored, planes >= 3 {
+                    // Stored as RGB, so the samples are already what the
+                    // caller wants at full width — no narrowing, no
+                    // transform, nothing lost.
+                    for x: Int in 0 ..< width {
+                        let pixel: UnsafeMutablePointer<Sample> = row + x * format.size
+                        pixel[format.red] = store(from[x * planes])
+                        pixel[format.green] = store(from[x * planes + 1])
+                        pixel[format.blue] = store(from[x * planes + 2])
                     }
-
-                    let color: JPEG.RGB = planes == 1
-                        ? .init(.init(truncatingIfNeeded: values[base] >> UInt16(shift)))
-                        : JPEG.YCbCr(
-                            y: .init(truncatingIfNeeded: values[base] >> UInt16(shift)),
-                            cb: .init(truncatingIfNeeded: values[base + 1] >> UInt16(shift)),
-                            cr: .init(truncatingIfNeeded: values[base + 2] >> UInt16(shift))
-                        ).rgb
-
-                    pixel[format.red] = store(UInt16(color.r) << UInt16(shift))
-                    pixel[format.green] = store(UInt16(color.g) << UInt16(shift))
-                    pixel[format.blue] = store(UInt16(color.b) << UInt16(shift))
-                    if let alpha: Int = format.alpha {
-                        pixel[alpha] = opaque
+                } else if planes < 3 {
+                    // One component: each channel is the sample, at the
+                    // precision the conversion would have left it.
+                    for x: Int in 0 ..< width {
+                        let pixel: UnsafeMutablePointer<Sample> = row + x * format.size
+                        let narrow: UInt8 = .init(truncatingIfNeeded: from[x * planes] >> shift)
+                        let value: Sample = store(UInt16(narrow) << shift)
+                        pixel[format.red] = value
+                        pixel[format.green] = value
+                        pixel[format.blue] = value
+                    }
+                } else {
+                    for x: Int in 0 ..< width {
+                        luma[x] = .init(truncatingIfNeeded: from[x * planes] >> shift)
+                        blueness[x] = .init(truncatingIfNeeded: from[x * planes + 1] >> shift)
+                        redness[x] = .init(truncatingIfNeeded: from[x * planes + 2] >> shift)
+                    }
+                    convert(luma, blueness, redness, width, packed)
+                    for x: Int in 0 ..< width {
+                        let pixel: UnsafeMutablePointer<Sample> = row + x * format.size
+                        pixel[format.red] = store(UInt16(packed[3 * x]) << shift)
+                        pixel[format.green] = store(UInt16(packed[3 * x + 1]) << shift)
+                        pixel[format.blue] = store(UInt16(packed[3 * x + 2]) << shift)
+                    }
+                }
+                if let alpha: Int = format.alpha {
+                    for x: Int in 0 ..< width {
+                        row[x * format.size + alpha] = opaque
                     }
                 }
             }
