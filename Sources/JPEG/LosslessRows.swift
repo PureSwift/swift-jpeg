@@ -18,31 +18,73 @@ extension JPEG {
         struct Reader {
             let base: UnsafePointer<UInt8>
             let count: Int
-            var bit: Int
+            /// The bits not yet taken, the next of them at the top.
+            var buffer: UInt64
+            /// How many bits of the buffer are counted as there. What is
+            /// below them is zeros or the bits that come next, never
+            /// anything else, so bringing more in over them changes
+            /// nothing.
+            var valid: Int
+            /// The byte the next bits to be brought in start at.
+            var position: Int
 
-            /// The next 57 bits or more, from the top of the word down.
+            init(base: UnsafePointer<UInt8>, count: Int) {
+                self.base = base
+                self.count = count
+                self.buffer = 0
+                self.valid = 0
+                self.position = 0
+            }
+
+            /// Brings the buffer up to 56 bits or more.
+            ///
+            /// Eight bytes are read and laid under the bits there are, and
+            /// the whole bytes of them that fit are counted. Past the end
+            /// of the interval the bits are zeros.
             @inline(__always)
-            func window() -> UInt64 {
-                let start: Int = self.bit &>> 3
-                guard start &+ 8 <= self.count else {
-                    return self.tail(start)
+            mutating func fill() {
+                guard self.position &+ 8 <= self.count else {
+                    // By value and back: a reader that is handed to a
+                    // function by address lives in memory from then on,
+                    // and every sample reads and writes it there.
+                    (self.buffer, self.valid, self.position) = Self.tail(
+                        self.base, self.count, self.buffer, self.valid, self.position
+                    )
+                    return
                 }
                 let word: UInt64 = .init(
-                    bigEndian: UnsafeRawPointer(self.base + start).loadUnaligned(as: UInt64.self)
+                    bigEndian: UnsafeRawPointer(self.base + self.position)
+                        .loadUnaligned(as: UInt64.self)
                 )
-                return word &<< UInt64(self.bit & 7)
+                self.buffer |= word &>> UInt64(self.valid)
+                self.position &+= (63 &- self.valid) &>> 3
+                self.valid |= 56
             }
 
             @inline(never)
-            private func tail(_ start: Int) -> UInt64 {
-                var word: UInt64 = 0
-                for offset: Int in 0 ..< 8 {
-                    word <<= 8
-                    if start + offset < self.count {
-                        word |= .init(self.base[start + offset])
+            private static func tail(
+                _ base: UnsafePointer<UInt8>,
+                _ count: Int,
+                _ buffer: UInt64,
+                _ valid: Int,
+                _ position: Int
+            ) -> (UInt64, Int, Int) {
+                var (buffer, valid, position): (UInt64, Int, Int) = (buffer, valid, position)
+                while valid <= 56 {
+                    if position < count {
+                        buffer |= UInt64(base[position]) &<< UInt64(56 &- valid)
                     }
+                    position += 1
+                    valid += 8
                 }
-                return word &<< UInt64(self.bit & 7)
+                return (buffer, valid, position)
+            }
+
+            /// Takes `bits` bits, at most 32, off the top.
+            @inline(__always)
+            mutating func take(_ bits: Int) {
+                self.buffer &<<= UInt64(bits)
+                self.valid &-= bits
             }
         }
 
@@ -82,7 +124,15 @@ extension JPEG {
         ) throws(JPEG.Failure) -> Int32 {
             // A code is at most 16 bits and what follows it at most 16, so one
             // window holds both.
-            let window: UInt64 = bits.window()
+            //
+            // The window is kept in a register from one sample to the next
+            // and topped up when it runs low, not read from memory for
+            // each: where the next code starts waits on this one's length,
+            // and a load in that chain is most of what a sample costs.
+            if bits.valid < 32 {
+                bits.fill()
+            }
+            let window: UInt64 = bits.buffer
             let entry: UInt16 =
                 short[.init(truncatingIfNeeded: window &>> UInt64(64 - Self.shortBits))]
             var category: Int = .init(entry &>> 8)
@@ -94,10 +144,10 @@ extension JPEG {
                 guard category == 16 else {
                     throw .decoding(.invalidEntropyCodedSymbol)
                 }
-                bits.bit &+= length
+                bits.take(length)
                 return -32768
             }
-            bits.bit &+= length &+ category
+            bits.take(length &+ category)
             // The category's bits, and what T.81 F.2.2.1 makes of them: as
             // they are if the first is set, and less 2^category - 1 if not.
             // Which it is is as good as a coin toss, so it is decided
@@ -224,7 +274,7 @@ extension JPEG {
                     // The reader is a local of this closure and is passed
                     // to what reads from it. Captured by a function nested
                     // here it would be boxed, and every read of it checked.
-                    var bits: Reader = .init(base: base, count: bytes.count, bit: 0)
+                    var bits: Reader = .init(base: base, count: bytes.count)
                     let end: Int = Swift.min(rows, y + each)
                     // The row that opens an interval has nothing above it,
                     // as the top of the image has not.
