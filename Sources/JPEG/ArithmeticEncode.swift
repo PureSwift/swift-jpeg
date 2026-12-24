@@ -16,6 +16,7 @@ extension JPEG.Data.Spectral {
             ? self.layout.mcus
             : self.layout.blocks(plane: planes[0], scan: scan)
         let total: Int = units.x * units.y
+        let kind: JPEG.Header.Scan.Kind = scan.kind(process: self.layout.process)
 
         var output: [UInt8] = []
         var coder: JPEG.Arithmetic.Encoder = .init()
@@ -45,6 +46,9 @@ extension JPEG.Data.Spectral {
                             arithmetic: block,
                             plane: plane,
                             component: bound,
+                            kind: kind,
+                            band: scan.band,
+                            approximation: scan.approximation,
                             conditioning: conditioning,
                             coder: &coder,
                             statistics: &statistics,
@@ -74,10 +78,18 @@ extension JPEG.Data.Spectral {
         return output
     }
 
+    /// Encodes what one scan holds of one block: all of it for a
+    /// sequential scan, and for a scan of a progressive frame one of the
+    /// four things T.81 G.1.3 has it hold. A first pass over a band codes
+    /// each coefficient's magnitude less its low bits, with its sign, the
+    /// way a sequential scan codes the whole of it.
     private func encode(
         arithmetic block: (x: Int, y: Int),
         plane: Int,
         component: JPEG.ScanComponent,
+        kind: JPEG.Header.Scan.Kind,
+        band: Range<Int>,
+        approximation: Int,
         conditioning: JPEG.Arithmetic.Conditioners,
         coder: inout JPEG.Arithmetic.Encoder,
         statistics: inout JPEG.Arithmetic.Statistics,
@@ -86,12 +98,48 @@ extension JPEG.Data.Spectral {
         let dcConditioning: JPEG.Arithmetic.Conditioning = conditioning.dc(component.dc)
         let acConditioning: JPEG.Arithmetic.Conditioning = conditioning.ac(component.ac)
 
+        let first: Int
+        let end: Int
+        let shift: Int
+        switch kind {
+        case .sequential:
+            (first, end, shift) = (0, 63, 0)
+
+        case .dc(refining: true):
+            let held: Int = .init(self.planes[plane][x: block.x, y: block.y, z: 0])
+            coder.encode(&statistics.fixed, held >> approximation & 1)
+            return
+
+        case .dc(refining: false):
+            (first, end, shift) = (0, 0, approximation)
+
+        case .ac(refining: true):
+            self.encode(
+                arithmeticRefining: block, plane: plane, component: component,
+                band: band, approximation: approximation, coder: &coder,
+                statistics: &statistics
+            )
+            return
+
+        case .ac(refining: false):
+            (first, end, shift) = (band.lowerBound, band.upperBound - 1, approximation)
+        }
+
+        /// The magnitude of a coefficient as this scan sees it, which is
+        /// what is left of it without its low bits, and its sign.
+        func level(_ k: Int) -> (magnitude: Int, negative: Bool) {
+            let value: Int = .init(self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]])
+            return (Int(value.magnitude) >> shift, value < 0)
+        }
+
+        if first == 0 {
         // -- the DC difference -----------------------------------------------
         var dc: [JPEG.Arithmetic.Context] = statistics.dc[component.dc] ?? .init(
             repeating: 0, count: 64
         )
         let base: Int = statistics.contexts[slot]
-        let coefficient: Int32 = .init(self.planes[plane][x: block.x, y: block.y, z: 0])
+        let coefficient: Int32 =
+            .init(self.planes[plane][x: block.x, y: block.y, z: 0]) >> Int32(shift)
         var difference: Int = .init(coefficient - statistics.predictors[slot])
 
         if difference == 0 {
@@ -149,6 +197,10 @@ extension JPEG.Data.Spectral {
             }
         }
         statistics.dc[component.dc] = dc
+        }
+        guard end > 0 else {
+            return
+        }
 
         // -- the AC coefficients ---------------------------------------------
         var ac: [JPEG.Arithmetic.Context] = statistics.ac[component.ac] ?? .init(
@@ -160,32 +212,27 @@ extension JPEG.Data.Spectral {
 
         // The last nonzero coefficient, so the end-of-block decision is posed
         // exactly once rather than at every position.
-        var last: Int = 63
-        while last > 0, self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[last]] == 0 {
+        let start: Int = Swift.max(first, 1)
+        var last: Int = end
+        while last >= start, level(last).magnitude == 0 {
             last -= 1
         }
 
-        var k: Int = 1
+        var k: Int = start
         while k <= last {
             var index: Int = 3 * (k - 1)
             coder.encode(&ac[index], 0)
 
-            while self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]] == 0 {
+            while level(k).magnitude == 0 {
                 coder.encode(&ac[index + 1], 0)
                 index += 3
                 k += 1
             }
             coder.encode(&ac[index + 1], 1)
 
-            var value: Int = .init(
-                self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]]
-            )
-            if value > 0 {
-                coder.encode(&statistics.fixed, 0)
-            } else {
-                value = -value
-                coder.encode(&statistics.fixed, 1)
-            }
+            let coded: (magnitude: Int, negative: Bool) = level(k)
+            var value: Int = coded.magnitude
+            coder.encode(&statistics.fixed, coded.negative ? 1 : 0)
             index += 2
 
             var magnitude: Int = 0
@@ -224,7 +271,72 @@ extension JPEG.Data.Spectral {
             k += 1
         }
 
-        if k <= 63 {
+        if k <= end {
+            coder.encode(&ac[3 * (k - 1)], 1)
+        }
+    }
+
+    /// Encodes one more bit of each coefficient of a band, T.81 G.1.3.3:
+    /// what `decode(arithmeticRefining:…)` reads.
+    private func encode(
+        arithmeticRefining block: (x: Int, y: Int),
+        plane: Int,
+        component: JPEG.ScanComponent,
+        band: Range<Int>,
+        approximation: Int,
+        coder: inout JPEG.Arithmetic.Encoder,
+        statistics: inout JPEG.Arithmetic.Statistics
+    ) {
+        var ac: [JPEG.Arithmetic.Context] = statistics.ac[component.ac] ?? .init(
+            repeating: 0, count: 256
+        )
+        defer {
+            statistics.ac[component.ac] = ac
+        }
+
+        /// The magnitude of a coefficient down to the bit this scan sends.
+        func level(_ k: Int) -> (magnitude: Int, negative: Bool) {
+            let value: Int = .init(self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]])
+            return (Int(value.magnitude) >> approximation, value < 0)
+        }
+
+        // The last coefficient of the band that has anything by the end of
+        // this scan, and the last that had anything before it.
+        let start: Int = band.lowerBound
+        var last: Int = band.upperBound - 1
+        while last >= start, level(last).magnitude == 0 {
+            last -= 1
+        }
+        var settled: Int = last
+        while settled >= start, level(settled).magnitude >> 1 == 0 {
+            settled -= 1
+        }
+
+        var k: Int = start
+        while k <= last {
+            var index: Int = 3 * (k - 1)
+            if k > settled {
+                coder.encode(&ac[index], 0)
+            }
+            while true {
+                let coded: (magnitude: Int, negative: Bool) = level(k)
+                if coded.magnitude != 0 {
+                    if coded.magnitude >> 1 != 0 {
+                        coder.encode(&ac[index + 2], coded.magnitude & 1)
+                    } else {
+                        coder.encode(&ac[index + 1], 1)
+                        coder.encode(&statistics.fixed, coded.negative ? 1 : 0)
+                    }
+                    break
+                }
+                coder.encode(&ac[index + 1], 0)
+                index += 3
+                k += 1
+            }
+            k += 1
+        }
+
+        if k <= band.upperBound - 1 {
             coder.encode(&ac[3 * (k - 1)], 1)
         }
     }
