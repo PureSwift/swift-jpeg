@@ -1384,10 +1384,16 @@ extension JPEG.BandEncoder {
     ) throws(JPEG.Failure) -> Bool where Destination: JPEG.Bytestream.Destination {
         typealias Spectral = JPEG.Data.Spectral<JPEG.Common>
 
-        guard Self.isEnabled, !format.isGray, !options.arithmetic else {
+        guard Self.isEnabled, !options.arithmetic else {
             return false
         }
+        // One component: the caller's samples if they are gray, and the
+        // luma of its pixels if they are not and no chroma is wanted.
+        let color: Bool = !format.isGray && options.subsampling != .gray
         if options.progressive {
+            guard color else {
+                return false
+            }
             return try Self.encode(
                 progressive: pixels, width: width, height: height, stride: stride,
                 format: format, metadata: metadata, options: options, stream: &stream
@@ -1396,22 +1402,32 @@ extension JPEG.BandEncoder {
         guard !options.optimizeHuffman else {
             return false
         }
-        let luma: Int
+        let luma: (x: Int, y: Int)
         switch options.subsampling {
-        case .s444: luma = 1
-        case .s420: luma = 2
-        default:    return false
+        case _ where !color:    luma = (1, 1)
+        case .s444, .gray:      luma = (1, 1)
+        case .s422:             luma = (2, 1)
+        case .s420:             luma = (2, 2)
         }
 
         let unit: JPEG.Component.Sampling = .init(x: 1, y: 1)
-        let layout: JPEG.Layout<JPEG.Common> = try .init(
-            format: .ycc(1, 2, 3, precision: 8),
-            process: .baseline,
-            width: width,
-            height: height,
-            sampling: [options.subsampling.luma, unit, unit],
-            selectors: [0, 1, 1]
-        )
+        let layout: JPEG.Layout<JPEG.Common> = color
+            ? try .init(
+                format: .ycc(1, 2, 3, precision: 8),
+                process: .baseline,
+                width: width,
+                height: height,
+                sampling: [options.subsampling.luma, unit, unit],
+                selectors: [0, 1, 1]
+            )
+            : try .init(
+                format: .y(1, precision: 8),
+                process: .baseline,
+                width: width,
+                height: height,
+                sampling: [unit],
+                selectors: [0]
+            )
 
         // The tables `Planar.compress` chooses.
         var quanta: [JPEG.Table.Quantization.Key: JPEG.Table.Quantization] = [:]
@@ -1420,7 +1436,9 @@ extension JPEG.BandEncoder {
         let chromaQuanta: JPEG.Table.Quantization =
             .standard(.chrominance, quality: options.quality, target: 1, baseline: true)
         quanta[0] = lumaQuanta
-        quanta[1] = chromaQuanta
+        if color {
+            quanta[1] = chromaQuanta
+        }
 
         let lumaDC: JPEG.Table.Huffman = try .standard(.luminance, class: .dc, target: 0)
         let lumaAC: JPEG.Table.Huffman = try .standard(.luminance, class: .ac, target: 0)
@@ -1429,8 +1447,10 @@ extension JPEG.BandEncoder {
         var tables: JPEG.Tables = .init()
         tables.push(lumaDC)
         tables.push(lumaAC)
-        tables.push(chromaDC)
-        tables.push(chromaAC)
+        if color {
+            tables.push(chromaDC)
+            tables.push(chromaAC)
+        }
 
         // The tables in the form the kernel divides by. A table with a
         // factor above 255 has none, and goes to the tiers.
@@ -1452,19 +1472,23 @@ extension JPEG.BandEncoder {
         )
 
         let mcus: (x: Int, y: Int) = layout.mcus
-        let lumaPitch: Int = mcus.x * 8 * luma
-        let lumaRows: Int = 8 * luma
+        let lumaPitch: Int = mcus.x * 8 * luma.x
+        let lumaRows: Int = 8 * luma.y
         let chromaPitch: Int = mcus.x * 8
         let lumaBytes: Int = lumaPitch * lumaRows
-        let chromaBytes: Int = chromaPitch * 8
-        // With the chroma halved: the two full-width rows a chroma row is
-        // made from.
-        let pairBytes: Int = luma == 2 ? 2 * lumaPitch : 0
+        let chromaBytes: Int = color ? chromaPitch * 8 : 0
+        // With the chroma halved: the full-width rows a chroma row is made
+        // from, two if it is halved down as well and one if not. And with
+        // no chroma kept, a row for the chroma of pixels that have it to
+        // be converted into and left.
+        let pairBytes: Int = color
+            ? (luma.x == 2 ? luma.y * lumaPitch : 0)
+            : (format.isGray ? 0 : lumaPitch)
         let total: Int = lumaBytes + 2 * chromaBytes + 2 * pairBytes
 
         // The most a row of MCUs can come to, and room for the padding and
         // the marker that may follow it.
-        let blocks: Int = luma * luma + 2
+        let blocks: Int = luma.x * luma.y + (color ? 2 : 0)
         let reserve: Int = mcus.x * blocks * Self.Bits.capacity + mcus.x * 16 + 64
 
         let convert: JPEG.Kernel.ForwardColorTransformBytes =
@@ -1563,7 +1587,10 @@ extension JPEG.BandEncoder {
                     let lumaRow: UnsafeMutablePointer<UInt8> = lumaBand + j * lumaPitch
                     guard y < height else {
                         lumaRow.update(from: lumaRow - lumaPitch, count: lumaPitch)
-                        if luma == 1 {
+                        if !color {
+                            continue
+                        }
+                        if luma.y == 1 {
                             let cb: UnsafeMutablePointer<UInt8> = cbBand + j * chromaPitch
                             let cr: UnsafeMutablePointer<UInt8> = crBand + j * chromaPitch
                             cb.update(from: cb - chromaPitch, count: chromaPitch)
@@ -1578,12 +1605,30 @@ extension JPEG.BandEncoder {
                     }
 
                     let source: UnsafePointer<UInt8> = pixels + y * stride
-                    if luma == 1 {
+                    if !color {
+                        if format.isGray {
+                            lumaRow.update(from: source, count: width)
+                        } else {
+                            convert(source, size, red, green, blue, width, lumaRow, cbPair, crPair)
+                        }
+                    } else if luma.x == 1 {
                         let cb: UnsafeMutablePointer<UInt8> = cbBand + j * chromaPitch
                         let cr: UnsafeMutablePointer<UInt8> = crBand + j * chromaPitch
                         convert(source, size, red, green, blue, width, lumaRow, cb, cr)
                         (cb + width).update(repeating: cb[width - 1], count: chromaPitch - width)
                         (cr + width).update(repeating: cr[width - 1], count: chromaPitch - width)
+                    } else if luma.y == 1 {
+                        // Halved across and not down: a chroma row from
+                        // each row of pixels, alone.
+                        convert(source, size, red, green, blue, width, lumaRow, cbPair, crPair)
+                        Self.reduce(
+                            above: cbPair, below: nil, width: width,
+                            into: cbBand + j * chromaPitch, pitch: chromaPitch, kernel: boxes
+                        )
+                        Self.reduce(
+                            above: crPair, below: nil, width: width,
+                            into: crBand + j * chromaPitch, pitch: chromaPitch, kernel: boxes
+                        )
                     } else {
                         let cb: UnsafeMutablePointer<UInt8> = cbPair + (j & 1) * lumaPitch
                         let cr: UnsafeMutablePointer<UInt8> = crPair + (j & 1) * lumaPitch
@@ -1611,10 +1656,10 @@ extension JPEG.BandEncoder {
                 }
 
                 for column: Int in 0 ..< mcus.x {
-                    for v: Int in 0 ..< luma {
-                        for h: Int in 0 ..< luma {
+                    for v: Int in 0 ..< luma.y {
+                        for h: Int in 0 ..< luma.x {
                             let mask: UInt64 = forward(
-                                lumaBand + (v * 8 * lumaPitch + (column * luma + h) * 8),
+                                lumaBand + (v * 8 * lumaPitch + (column * luma.x + h) * 8),
                                 lumaPitch, lumaR, levels
                             )
                             try Self.encode(
@@ -1623,20 +1668,22 @@ extension JPEG.BandEncoder {
                             )
                         }
                     }
-                    let cb: UInt64 = forward(
-                        cbBand + column * 8, chromaPitch, chromaR, levels
-                    )
-                    try Self.encode(
-                        levels, mask: cb, dc: chromaDC, ac: chromaAC,
-                        shortcuts: chromaS, to: &sink, predictor: &predictors.1
-                    )
-                    let cr: UInt64 = forward(
-                        crBand + column * 8, chromaPitch, chromaR, levels
-                    )
-                    try Self.encode(
-                        levels, mask: cr, dc: chromaDC, ac: chromaAC,
-                        shortcuts: chromaS, to: &sink, predictor: &predictors.2
-                    )
+                    if color {
+                        let cb: UInt64 = forward(
+                            cbBand + column * 8, chromaPitch, chromaR, levels
+                        )
+                        try Self.encode(
+                            levels, mask: cb, dc: chromaDC, ac: chromaAC,
+                            shortcuts: chromaS, to: &sink, predictor: &predictors.1
+                        )
+                        let cr: UInt64 = forward(
+                            crBand + column * 8, chromaPitch, chromaR, levels
+                        )
+                        try Self.encode(
+                            levels, mask: cr, dc: chromaDC, ac: chromaAC,
+                            shortcuts: chromaS, to: &sink, predictor: &predictors.2
+                        )
+                    }
 
                     index += 1
                     if restartInterval > 0, index % restartInterval == 0, index < units {
