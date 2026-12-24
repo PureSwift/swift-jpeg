@@ -173,15 +173,10 @@ static inline void idct_pass(v8 *d, int drop) {
     d[4] = r4; d[5] = r5; d[6] = r6; d[7] = r7;
 }
 
-/* The two passes and the store, on coefficients already in registers: what
- * the plain kernel and the dequantizing one share. */
-static inline void idct8_body(v8 *d, int32_t precision,
-                              uint16_t *JPEG_NONNULL samples) {
-    idct_pass(d, CONST_BITS - PASS_BITS);
-    transpose8(d);
-    idct_pass(d, CONST_BITS + PASS_BITS + 3);
-    transpose8(d);
-
+/* The clamp and the store of sixteen-bit samples, from a block the two
+ * passes have been run on. */
+static inline void store_words(const v8 *d, int32_t precision,
+                               uint16_t *JPEG_NONNULL samples) {
     const int32x4_t shift = vdupq_n_s32(1 << (precision - 1));
     const int32x4_t ceiling = vdupq_n_s32((1 << precision) - 1);
 
@@ -202,30 +197,129 @@ void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
         d[i].lo = vld1q_s32(coefficients + i * 8);
         d[i].hi = vld1q_s32(coefficients + i * 8 + 4);
     }
-    idct8_body(d, precision, samples);
+    idct_pass(d, CONST_BITS - PASS_BITS);
+    transpose8(d);
+    idct_pass(d, CONST_BITS + PASS_BITS + 3);
+    transpose8(d);
+    store_words(d, precision, samples);
+}
+
+/* `idct_pass` for four lanes whose rows four to seven are zero.
+ *
+ * Every term of the pass that has one of those rows as a factor is zero,
+ * and this is the pass with those terms left out: the same products and the
+ * same sums of what remains, so the same integers, by nine multiplications
+ * where the pass has fourteen. `d6` gone, `e2` is `e1`; `d4` gone, `ex` is
+ * `e0`; and of the odd half only what `d1` and `d3` reach is left. */
+static inline void idct_sparse4(int32x4_t d0, int32x4_t d1, int32x4_t d2,
+                                int32x4_t d3, int32x4_t *r, int drop) {
+    const int32x4_t rounding = vdupq_n_s32(1 << (drop - 1));
+    const int32x4_t shift = vdupq_n_s32(-drop);
+
+    const int32x4_t e1 = vmulq_n_s32(d2, FIX_0_541196100);
+    const int32x4_t e3 = vaddq_s32(e1, vmulq_n_s32(d2, FIX_0_765366865));
+    const int32x4_t e0 = vshlq_n_s32(d0, CONST_BITS);
+
+    const int32x4_t t10 = vaddq_s32(vaddq_s32(e0, e3), rounding);
+    const int32x4_t t13 = vaddq_s32(vsubq_s32(e0, e3), rounding);
+    const int32x4_t t11 = vaddq_s32(vaddq_s32(e0, e1), rounding);
+    const int32x4_t t12 = vaddq_s32(vsubq_s32(e0, e1), rounding);
+
+    const int32x4_t z5 = vmulq_n_s32(vaddq_s32(d3, d1), FIX_1_175875602);
+    const int32x4_t z1 = vmulq_n_s32(d1, -FIX_0_899976223);
+    const int32x4_t z2 = vmulq_n_s32(d3, -FIX_2_562915447);
+    const int32x4_t z3 = vaddq_s32(vmulq_n_s32(d3, -FIX_1_961570560), z5);
+    const int32x4_t z4 = vaddq_s32(vmulq_n_s32(d1, -FIX_0_390180644), z5);
+
+    const int32x4_t o0 = vaddq_s32(z1, z3);
+    const int32x4_t o1 = vaddq_s32(z2, z4);
+    const int32x4_t o2 =
+        vaddq_s32(vmulq_n_s32(d3, FIX_3_072711026), vaddq_s32(z2, z3));
+    const int32x4_t o3 =
+        vaddq_s32(vmulq_n_s32(d1, FIX_1_501321110), vaddq_s32(z1, z4));
+
+    r[0] = vshlq_s32(vaddq_s32(t10, o3), shift);
+    r[7] = vshlq_s32(vsubq_s32(t10, o3), shift);
+    r[1] = vshlq_s32(vaddq_s32(t11, o2), shift);
+    r[6] = vshlq_s32(vsubq_s32(t11, o2), shift);
+    r[2] = vshlq_s32(vaddq_s32(t12, o1), shift);
+    r[5] = vshlq_s32(vsubq_s32(t12, o1), shift);
+    r[3] = vshlq_s32(vaddq_s32(t13, o0), shift);
+    r[4] = vshlq_s32(vsubq_s32(t13, o0), shift);
+}
+
+/* Four levels by their factors. A level is a signed word and a factor an
+ * unsigned one, so each is widened its own way and the product taken in 32
+ * bits, which it fits. */
+static inline int32x4_t dequantize4(int16x4_t level, uint16x4_t factor) {
+    return vmulq_s32(vmovl_s16(level), vreinterpretq_s32_u32(vmovl_u16(factor)));
+}
+
+/* Dequantizes a block and runs both passes on it, leaving its rows in `d`.
+ *
+ * Nearly half the blocks of a photograph that have anything but a DC term
+ * have nothing outside their first four rows and columns, the low
+ * frequencies. For those the first pass has four lanes to do and not eight,
+ * the other four being zero before it and after, and each pass is
+ * `idct_sparse4`: under half the work of the two full passes, for the same
+ * integers. A block is tested for it by the bits of its levels, which are
+ * in registers already. */
+static inline void dequantize_passes(const int16_t *JPEG_NONNULL levels,
+                                     const uint16_t *JPEG_NONNULL factors,
+                                     v8 *d) {
+    int16x8_t level[8];
+    for (int i = 0; i < 8; i++) {
+        level[i] = vld1q_s16(levels + i * 8);
+    }
+    const uint64x2_t upper = vreinterpretq_u64_s16(
+        vorrq_s16(vorrq_s16(level[0], level[1]), vorrq_s16(level[2], level[3])));
+    const uint64x2_t lower = vreinterpretq_u64_s16(
+        vorrq_s16(vorrq_s16(level[4], level[5]), vorrq_s16(level[6], level[7])));
+
+    if ((vgetq_lane_u64(upper, 1) | vgetq_lane_u64(lower, 0) |
+         vgetq_lane_u64(lower, 1)) == 0) {
+        int32x4_t c[8];
+        idct_sparse4(
+            dequantize4(vget_low_s16(level[0]), vld1_u16(factors)),
+            dequantize4(vget_low_s16(level[1]), vld1_u16(factors + 8)),
+            dequantize4(vget_low_s16(level[2]), vld1_u16(factors + 16)),
+            dequantize4(vget_low_s16(level[3]), vld1_u16(factors + 24)),
+            c, CONST_BITS - PASS_BITS);
+        /* The block transposed has its first four rows in `c`, the low half
+         * of each from rows zero to three and the high from four to seven,
+         * and nothing in its last four. */
+        transpose4(&c[0], &c[1], &c[2], &c[3]);
+        transpose4(&c[4], &c[5], &c[6], &c[7]);
+        int32x4_t low[8], high[8];
+        idct_sparse4(c[0], c[1], c[2], c[3], low, CONST_BITS + PASS_BITS + 3);
+        idct_sparse4(c[4], c[5], c[6], c[7], high, CONST_BITS + PASS_BITS + 3);
+        for (int i = 0; i < 8; i++) {
+            d[i].lo = low[i];
+            d[i].hi = high[i];
+        }
+    } else {
+        for (int i = 0; i < 8; i++) {
+            const uint16x8_t factor = vld1q_u16(factors + i * 8);
+            d[i].lo = dequantize4(vget_low_s16(level[i]), vget_low_u16(factor));
+            d[i].hi = dequantize4(vget_high_s16(level[i]), vget_high_u16(factor));
+        }
+        idct_pass(d, CONST_BITS - PASS_BITS);
+        transpose8(d);
+        idct_pass(d, CONST_BITS + PASS_BITS + 3);
+    }
+    transpose8(d);
 }
 
 /* Dequantizes and transforms in one call, as `jpeg_accel_dequantize_idct8_avx2`
  * does: the levels are widened and multiplied in the registers the transform
- * then works in, and never stored between. A level is a signed word and a
- * factor an unsigned one, so each is widened its own way and the product
- * taken in 32 bits, which it fits. */
+ * then works in, and never stored between. */
 void jpeg_accel_dequantize_idct8_neon(const int16_t *JPEG_NONNULL levels,
                                       const uint16_t *JPEG_NONNULL factors,
                                       int32_t precision,
                                       uint16_t *JPEG_NONNULL samples) {
     v8 d[8];
-    for (int i = 0; i < 8; i++) {
-        const int16x8_t level = vld1q_s16(levels + i * 8);
-        const uint16x8_t factor = vld1q_u16(factors + i * 8);
-        d[i].lo = vmulq_s32(
-            vmovl_s16(vget_low_s16(level)),
-            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(factor))));
-        d[i].hi = vmulq_s32(
-            vmovl_high_s16(level),
-            vreinterpretq_s32_u32(vmovl_high_u16(factor)));
-    }
-    idct8_body(d, precision, samples);
+    dequantize_passes(levels, factors, d);
+    store_words(d, precision, samples);
 }
 
 /* One 8-point forward transform across the eight rows. */
@@ -407,21 +501,7 @@ void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
                                             uint8_t *JPEG_NONNULL rows,
                                             ptrdiff_t stride) {
     v8 d[8];
-    for (int i = 0; i < 8; i++) {
-        const int16x8_t level = vld1q_s16(levels + i * 8);
-        const uint16x8_t factor = vld1q_u16(factors + i * 8);
-        d[i].lo = vmulq_s32(
-            vmovl_s16(vget_low_s16(level)),
-            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(factor))));
-        d[i].hi = vmulq_s32(
-            vmovl_s16(vget_high_s16(level)),
-            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(factor))));
-    }
-
-    idct_pass(d, CONST_BITS - PASS_BITS);
-    transpose8(d);
-    idct_pass(d, CONST_BITS + PASS_BITS + 3);
-    transpose8(d);
+    dequantize_passes(levels, factors, d);
 
     const int32x4_t shift = vdupq_n_s32(128);
     for (int i = 0; i < 8; i++) {
