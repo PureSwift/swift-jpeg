@@ -212,10 +212,58 @@ extension JPEG.Data.Spectral {
         return raw &+ (negative & (1 &- (1 &<< category)))
     }
 
+    /// How many entries ``shorten(ac:into:)`` makes: one for every ten bits
+    /// a scan could show next.
+    static var shortCount: Int { 1024 }
+
+    /// For each ten bits that could come next in a scan, the coefficient
+    /// they code, if they code one whole.
+    ///
+    /// An AC coefficient is a code, which says how many zeros precede it
+    /// and how many bits its amplitude takes, and then those bits. Nearly
+    /// always the two together are ten bits or fewer: the common codes are
+    /// two to six bits and the common amplitudes one to three. For those
+    /// the next ten bits settle everything, so everything is worked out
+    /// here once: an entry holds the coefficient in its high half, the run
+    /// of zeros above its low byte, and in that byte how many bits the
+    /// code and amplitude took. It is zero for ten bits that are something
+    /// else — a longer code, an end of block, a run of sixteen zeros, or
+    /// nothing valid — which the long way round still decodes.
+    ///
+    /// Each entry is made by that long way, from the same table, so the
+    /// two cannot disagree. A code no longer than ten bits is recognised
+    /// from those bits whatever follows them, which is what makes it sound
+    /// to ask with zeros following.
+    static func shorten(
+        ac table: UnsafePointer<Int32>,
+        into short: UnsafeMutablePointer<Int32>
+    ) {
+        for prefix: Int in 0 ..< Self.shortCount {
+            short[prefix] = 0
+            let bits: UInt64 = .init(prefix) &<< 54
+            let code: Int = Self.symbol(table, bits)
+            guard code >= 0 else {
+                continue
+            }
+            let length: Int = code & 0xFF
+            let run: Int = code &>> 12
+            let size: Int = (code &>> 8) & 0x0F
+            guard size > 0, run <= 15, length + size <= 10 else {
+                continue
+            }
+            let value: Int = Self.amplitude(bits, at: length, category: size)
+            short[prefix] = .init(truncatingIfNeeded: value &<< 16 | run &<< 8 | (length + size))
+        }
+    }
+
     /// Decodes one block of a sequential scan into 64 zeroed coefficients.
     ///
     /// The symbols, the coefficients and the errors of the block decoder in
     /// `Decode.swift`, which is the definition this is held to.
+    ///
+    /// -   Parameter short: The table ``shorten(ac:into:)`` makes of `ac`,
+    ///     if the caller has one. It changes how fast a block decodes and
+    ///     nothing else.
     ///
     /// -   Returns: The zigzag position of the last coefficient the block
     ///     codes, which is zero when it codes nothing but its DC term. An
@@ -229,7 +277,8 @@ extension JPEG.Data.Spectral {
         ac: UnsafePointer<Int32>,
         zigzag: UnsafePointer<Int>,
         from reader: inout JPEG.Bitstream.Direct,
-        predictor: inout Int32
+        predictor: inout Int32,
+        short: UnsafePointer<Int32>? = nil
     ) throws(JPEG.Failure) -> Int {
         if reader.count < 32 {
             reader.refill()
@@ -259,6 +308,20 @@ extension JPEG.Data.Spectral {
         while z < 64 {
             if reader.count < 32 {
                 reader.refill()
+            }
+            if let short: UnsafePointer<Int32> = short {
+                let entry: Int = .init(short[.init(truncatingIfNeeded: reader.bits &>> 54)])
+                if entry != 0 {
+                    z += (entry &>> 8) & 0x0F
+                    guard z < 64 else {
+                        throw .decoding(.invalidEntropyCodedSymbol)
+                    }
+                    coefficients[zigzag[z]] = .init(truncatingIfNeeded: entry &>> 16)
+                    reader.skip(entry & 0xFF)
+                    last = z
+                    z += 1
+                    continue
+                }
             }
             let code: Int = Self.symbol(ac, reader.bits)
             guard code >= 0 else {
