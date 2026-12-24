@@ -302,8 +302,9 @@ void jpeg_accel_ycc_rows_to_rgb_neon(const uint8_t *JPEG_NONNULL y,
  * each of Y, Cb and Cr; two rows averaged in two by two boxes, `2 * count`
  * samples of each read and `count` written; and the fused forward transform
  * and quantizer from eight rows of bytes, `stride` apart, whose reciprocal
- * table is 64 high halves of the multipliers, their 64 low halves, and the
- * 64 addends. Its levels are written in zigzag order, and it returns a mask
+ * table is 64 multipliers, 64 scales and 64 addends, a level being
+ * `((magnitude + addend) * multiplier >> 13) * scale >> 15`. Its levels
+ * are written in zigzag order, and it returns a mask
  * with a bit set for each that is not zero, the lowest for the first. Each
  * reads and writes exactly what it is given. */
 void jpeg_accel_rgb_rows_to_ycc_avx2(const uint8_t *JPEG_NONNULL pixels,
