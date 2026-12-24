@@ -255,16 +255,36 @@ name, but older binaries did bind to that symbol, so both are implemented.
 
 ## Performance
 
-Honest numbers, measured on a 1024×1024 4:2:0 image against the system
-libjpeg-turbo on the same machine, both through a C ABI:
+Through the C ABI, on a 1024×1024 baseline image, this library runs at about
+the speed of the system libjpeg-turbo. One C program, `Conformance/benchmark.c`,
+is run against both shared libraries on the same machine within the same few
+seconds, and the figure is how fast this one is as a fraction of the other:
 
-| | decode | | encode | |
+| | 4:2:0 decode | 4:2:0 encode | 4:4:4 decode | 4:4:4 encode |
 | --- | --- | --- | --- | --- |
-| libjpeg-turbo | 0.0056 s | 187 Mpixel/s | 0.0046 s | 228 Mpixel/s |
-| swift-jpeg | 0.0436 s | 24 Mpixel/s | 0.0416 s | 25 Mpixel/s |
+| x86_64, AVX2 | 1.08 | 1.04 | 1.20 | 1.16 |
+| aarch64, NEON | 0.95 | 0.97 | 0.93 | 1.00 |
 
-So roughly **8× slower on decode and 9× on encode**, from 310× before any
-optimization work.
+Those are from one run of the CI performance job, on GitHub's hosted runners,
+where the times behind the first row were 2.6 ms against 2.8 to decode and
+2.4 ms against 2.5 to encode at 4:2:0. The ratio moves with the processor the
+runner happens to be: across runs the x86_64 figures have ranged from 0.90 to
+1.21, and the lowest of them is always the 4:2:0 encode on an Intel machine.
+`Conformance/benchmark.floor` holds every case on both architectures at 0.90,
+and the job fails when one falls more than noise below it.
+`Conformance/benchmark.sh` reproduces the comparison wherever libjpeg-turbo is
+installed.
+
+That is the common case and not every case. It covers eight-bit baseline images,
+gray or three-component, at the usual samplings, which go through a pair of
+band-at-a-time paths described below. Progressive, arithmetic-coded, lossless
+and wider-sample images go through the general tiers, which are several times
+slower than libjpeg-turbo and are what the rest of this section mostly
+describes.
+
+It started somewhere else. The first measurement of this library through the C
+ABI was 310× slower than libjpeg-turbo, and the first round of work brought
+that to roughly 8× on decode and 9× on encode.
 
 Three kinds of thing produced that. The first was structural: a lexer that
 consumed from the front of an array and so cost time quadratic in the file size,
@@ -322,10 +342,10 @@ image on the same AVX2 machine now measures:
 | gray | 0.0084 s | 126 Mpixel/s | 0.0089 s | 118 Mpixel/s |
 | progressive 4:2:0 | 0.0325 s | 32 Mpixel/s | 0.0956 s | 10.5 Mpixel/s |
 
-`swift run -c release jpeg-benchmark --pixels` reproduces it. These are not
-comparable with the first table: that one goes through the C ABI and was taken
-before the work described here, and libjpeg-turbo has not been measured again
-beside these. The progressive encode figure is as slow as it looks: its
+`swift run -c release jpeg-benchmark --pixels` reproduces it. These were taken
+before the band paths below existed, on a slower machine than the runners
+behind the table at the top, and are not comparable with it. The progressive
+encode figure is as slow as it looks: its
 refinement scans walk every coefficient of every block twice, and little has
 been done for them yet.
 
@@ -339,6 +359,20 @@ registers for the length of a block, and the nonzero coefficients of a block
 are found by a vector compare instead of 63 tests. Quantization is fused with
 the forward transform. Each of those writes the same bytes as before, and is
 held to that by a test.
+
+The last step was to stop moving a whole image between stages at all.
+`JPEG.BandDecoder` and `JPEG.BandEncoder` take the common case — eight-bit
+baseline, the standard samplings — a row of blocks at a time, in bytes, with
+nothing the size of the image allocated but the caller's pixels or the file.
+Decoding reads the entropy coded data where the caller's bytes lie, resolves a
+short code and its amplitude in one table lookup, and hands each block to a
+kernel that dequantizes, transforms and stores bytes; encoding does the
+reverse, with a kernel that transforms, quantizes, puts the levels in zigzag
+order and returns a mask of the ones that are not zero, so the Huffman coder
+visits only those. The entropy coders themselves are Swift, and scalar. The
+tiers remain the definition: the band paths are held to their pixels and
+their bytes exactly, on every fixture, and anything outside the common case
+still goes through them.
 
 The kernels are bit-exact against the portable ones. The transforms are checked
 over 8192 blocks in each direction, and the two colour kernels exhaustively —
