@@ -240,6 +240,18 @@ extension JPEG.Bitstream {
         return .init(truncatingIfNeeded: (window &<< (self.bit & 7)) &>> (32 - count))
     }
 
+    /// Runs `body` on the bytes this reads from: the entropy coded data
+    /// with its stuffing gone.
+    ///
+    /// For a decoder that keeps its own place in them. ``window()`` finds
+    /// the bytes through the array every time it is called, which a loop
+    /// that calls it once a sample pays for.
+    func withUnsafeBytes<T, E>(
+        _ body: (UnsafeBufferPointer<UInt8>) throws(E) -> T
+    ) throws(E) -> T {
+        try self.bytes.withUnsafeBufferPointer { (bytes) throws(E) in try body(bytes) }
+    }
+
     /// Returns the next 64 bits, left justified, zero-padded past the end.
     ///
     /// The bit at the read position is the *top* bit of the result, so a field
