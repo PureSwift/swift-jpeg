@@ -16,6 +16,26 @@ import JPEGAccelerate
 /// These extend the accelerated suite because they share its hazard: which
 /// kernels are installed, and whether the band decoder runs, are both
 /// process-wide. That suite is serialized.
+/// An error written out so that two of the same error read the same.
+///
+/// A few errors carry a set, and a set is written in whatever order it
+/// happens to hold its members, which two sets of the same members need
+/// not share. Tests that compare one decoder's failure with another's by
+/// what they print were comparing that order too. Here the members of each
+/// set are put in order first.
+func described(_ error: any Error) -> String {
+    var text: Substring = "\(error)"[...]
+    var result: String = ""
+    while let open: Range<Substring.Index> = text.range(of: "Set(["),
+          let close: Range<Substring.Index> = text[open.upperBound...].range(of: "])") {
+        let members: [Substring] = text[open.upperBound ..< close.lowerBound]
+            .split(separator: ",").map { $0.drop { $0 == " " } }.sorted()
+        result += text[..<open.upperBound] + members.joined(separator: ", ") + "])"
+        text = text[close.upperBound...]
+    }
+    return result + text
+}
+
 extension AccelerateTests {
     private struct Noise {
         private var state: UInt64
@@ -468,7 +488,7 @@ extension AccelerateTests {
             do {
                 return "pixels \(try Self.pixels(bytes, as: .rgb, bands: bands).hashValue)"
             } catch {
-                return "error \(error)"
+                return "error \(described(error))"
             }
         }
 
@@ -606,13 +626,30 @@ extension AccelerateTests {
             do {
                 return "pixels \(try Self.pixels(made, as: .rgb, bands: bands))"
             } catch {
-                return "error \(error)"
+                return "error \(described(error))"
             }
         }
         let expected: String = outcome(bands: false)
         #expect(outcome(bands: true) == expected)
         // That the three cases are the three meant.
         #expect(expected.hasPrefix("error") == (filled == 62))
+    }
+
+    /// The same error twice, its set built in two orders and to two
+    /// sizes, which is what makes two sets hold the same members
+    /// differently.
+    @Test("an error with a set in it reads the same however the set is held")
+    func describedInOrder() {
+        var grown: Set<JPEG.Component.Key> = .init(minimumCapacity: 64)
+        for member: JPEG.Component.Key in [111, 3, 20, 1] {
+            grown.insert(member)
+        }
+        let plain: Set<JPEG.Component.Key> = [1, 20, 3, 111]
+        let first: JPEG.Failure = .decoding(.undefinedScanComponentReference(7, plain))
+        let second: JPEG.Failure = .decoding(.undefinedScanComponentReference(7, grown))
+        #expect(described(first) == described(second))
+        #expect(described(first).contains("Set([1, 111, 20, 3])"))
+        #expect(described(first).hasSuffix("))"))
     }
 
     // MARK: a file read where it lies
@@ -631,7 +668,7 @@ extension AccelerateTests {
             }
             return "pixels \(pixels.hashValue)"
         } catch {
-            return "error \(error)"
+            return "error \(described(error))"
         }
     }
 
@@ -643,7 +680,7 @@ extension AccelerateTests {
             }
             return "pixels \(pixels.hashValue)"
         } catch {
-            return "error \(error)"
+            return "error \(described(error))"
         }
     }
 
