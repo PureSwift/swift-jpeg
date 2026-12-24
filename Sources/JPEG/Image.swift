@@ -462,6 +462,29 @@ extension JPEG {
         return (samples.width, samples.height, samples.metadata)
     }
 
+    /// Decodes a JPEG held as memory into rows the caller owns.
+    ///
+    /// ``decode(_:as:scale:rows:stride:)`` for a file that is not in an
+    /// array, such as one a C caller handed over or one mapped from disk.
+    /// The common case reads it where it lies. Anything else is decoded
+    /// from an array of it, as if the caller had made one.
+    @discardableResult
+    public static func decode(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        as format: PixelFormat = .rgb,
+        scale: Int = 8,
+        rows: UnsafeMutablePointer<UInt8>,
+        stride: Int
+    ) throws(JPEG.Failure) -> (width: Int, height: Int, metadata: [JPEG.Metadata]) {
+        if scale == 8, let direct: JPEG.BandDecoder = .init(bytes) {
+            try direct.decode(bytes, as: format, into: rows, stride: stride)
+            return (direct.width, direct.height, direct.metadata)
+        }
+        return try Self.decode(
+            [UInt8](bytes), as: format, scale: scale, rows: rows, stride: stride
+        )
+    }
+
     @available(macOS 26.0, iOS 26.0, macCatalyst 26.0, tvOS 26.0, watchOS 26.0, visionOS 26.0, *)
     @discardableResult
     public static func decode(
