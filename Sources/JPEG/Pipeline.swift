@@ -760,7 +760,9 @@ extension JPEG.BandEncoder {
         return entries
     }
 
-    /// Codes one block.
+    /// Codes one block, whose levels are in zigzag order and whose `mask`
+    /// has a bit set for each that is not zero, as the transform kernel
+    /// leaves them.
     ///
     /// The bits `Spectral.encode(_:dc:ac:to:predictor:nonzero:)` writes,
     /// which is the definition this is held to, with a coefficient near
@@ -770,14 +772,12 @@ extension JPEG.BandEncoder {
     @inline(__always)
     static func encode(
         _ levels: UnsafePointer<Int16>,
+        mask: UInt64,
         dc: UnsafePointer<UInt32>,
         ac: UnsafePointer<UInt32>,
         shortcuts: UnsafePointer<UInt32>,
-        zigzag: UnsafePointer<Int>,
-        unzigzag: UnsafePointer<UInt8>,
         to sink: inout JPEG.BitstreamWriter.Sink,
-        predictor: inout Int32,
-        nonzero: JPEG.Kernel.NonzeroMask?
+        predictor: inout Int32
     ) throws(JPEG.Failure) {
         let first: Int32 = .init(levels[0])
         let difference: Int = .init(first &- predictor)
@@ -797,21 +797,8 @@ extension JPEG.BandEncoder {
             count: .init(entry >> 16) + amplitude.category
         )
 
-        // Which coefficients are not zero, a bit each, in zigzag order.
-        var mask: UInt64 = 0
-        if let nonzero: JPEG.Kernel.NonzeroMask = nonzero {
-            var stored: UInt64 = nonzero(levels) & ~1
-            while stored != 0 {
-                let index: Int = stored.trailingZeroBitCount
-                stored &= stored &- 1
-                mask |= 1 &<< UInt64(unzigzag[index])
-            }
-        } else {
-            for z: Int in 1 ..< 64 {
-                let nonzero: UInt64 = levels[zigzag[z]] != 0 ? 1 : 0
-                mask |= nonzero &<< UInt64(z)
-            }
-        }
+        // The AC coefficients that are not zero.
+        var mask: UInt64 = mask & ~1
 
         var next: Int = 1
         while mask != 0 {
@@ -819,7 +806,7 @@ extension JPEG.BandEncoder {
             mask &= mask &- 1
             var run: Int = z &- next
             next = z &+ 1
-            let value: Int = .init(levels[zigzag[z]])
+            let value: Int = .init(levels[z])
 
             // Within 31 of zero after fewer than 16 zeros: one lookup.
             if run < 16, UInt(bitPattern: value &+ 31) < 63 {
@@ -969,7 +956,6 @@ extension JPEG.BandEncoder {
         let boxes: JPEG.Kernel.BoxPairsBytes = JPEG.Kernel.boxPairsBytes
         let forward: JPEG.Kernel.ForwardTransformQuantizeBytes =
             JPEG.Kernel.forwardTransformQuantizeBytes
-        let nonzero: JPEG.Kernel.NonzeroMask? = JPEG.Kernel.nonzeroMask
 
         let size: Int32 = .init(format.size)
         let red: Int32 = .init(format.red)
@@ -991,8 +977,6 @@ extension JPEG.BandEncoder {
         try chromaAC.encoder().withUnsafeEntries { (chromaAC) throws(JPEG.Failure) in
         try lumaShortcuts.withUnsafeBufferPointer { (lumaS) throws(JPEG.Failure) in
         try chromaShortcuts.withUnsafeBufferPointer { (chromaS) throws(JPEG.Failure) in
-        try JPEG.zigzag.withUnsafeBufferPointer { (zigzag) throws(JPEG.Failure) in
-        try JPEG.unzigzag.withUnsafeBufferPointer { (unzigzag) throws(JPEG.Failure) in
         try lumaReciprocal.withUnsafeBufferPointer { (lumaR) throws(JPEG.Failure) in
         try chromaReciprocal.withUnsafeBufferPointer { (chromaR) throws(JPEG.Failure) in
         try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: total) {
@@ -1013,8 +997,6 @@ extension JPEG.BandEncoder {
             let chromaAC: UnsafePointer<UInt32> = chromaAC.baseAddress!
             let lumaS: UnsafePointer<UInt32> = lumaS.baseAddress!
             let chromaS: UnsafePointer<UInt32> = chromaS.baseAddress!
-            let zigzag: UnsafePointer<Int> = zigzag.baseAddress!
-            let unzigzag: UnsafePointer<UInt8> = unzigzag.baseAddress!
             let lumaR: UnsafePointer<UInt16> = lumaR.baseAddress!
             let chromaR: UnsafePointer<UInt16> = chromaR.baseAddress!
 
@@ -1097,28 +1079,29 @@ extension JPEG.BandEncoder {
                 for column: Int in 0 ..< mcus.x {
                     for v: Int in 0 ..< luma {
                         for h: Int in 0 ..< luma {
-                            forward(
+                            let mask: UInt64 = forward(
                                 lumaBand + (v * 8 * lumaPitch + (column * luma + h) * 8),
                                 lumaPitch, lumaR, levels
                             )
                             try Self.encode(
-                                levels, dc: lumaDC, ac: lumaAC, shortcuts: lumaS,
-                                zigzag: zigzag, unzigzag: unzigzag, to: &sink,
-                                predictor: &predictors.0, nonzero: nonzero
+                                levels, mask: mask, dc: lumaDC, ac: lumaAC,
+                                shortcuts: lumaS, to: &sink, predictor: &predictors.0
                             )
                         }
                     }
-                    forward(cbBand + column * 8, chromaPitch, chromaR, levels)
-                    try Self.encode(
-                        levels, dc: chromaDC, ac: chromaAC, shortcuts: chromaS,
-                        zigzag: zigzag, unzigzag: unzigzag, to: &sink,
-                        predictor: &predictors.1, nonzero: nonzero
+                    let cb: UInt64 = forward(
+                        cbBand + column * 8, chromaPitch, chromaR, levels
                     )
-                    forward(crBand + column * 8, chromaPitch, chromaR, levels)
                     try Self.encode(
-                        levels, dc: chromaDC, ac: chromaAC, shortcuts: chromaS,
-                        zigzag: zigzag, unzigzag: unzigzag, to: &sink,
-                        predictor: &predictors.2, nonzero: nonzero
+                        levels, mask: cb, dc: chromaDC, ac: chromaAC,
+                        shortcuts: chromaS, to: &sink, predictor: &predictors.1
+                    )
+                    let cr: UInt64 = forward(
+                        crBand + column * 8, chromaPitch, chromaR, levels
+                    )
+                    try Self.encode(
+                        levels, mask: cr, dc: chromaDC, ac: chromaAC,
+                        shortcuts: chromaS, to: &sink, predictor: &predictors.2
                     )
 
                     index += 1
@@ -1134,8 +1117,6 @@ extension JPEG.BandEncoder {
             }
             sink.finish()
             used = sink.cursor - output
-        }
-        }
         }
         }
         }
