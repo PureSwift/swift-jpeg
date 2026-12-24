@@ -93,8 +93,16 @@ extension JPEG.Bytestream.Destination {
 
 extension Array: JPEG.Bytestream.Destination where Element == UInt8 {
     /// Appends to this array.
+    ///
+    /// An empty array takes the bytes as they are, storage and all, which
+    /// is what lets an encoder that builds its whole file in one array
+    /// hand it over without a copy.
     public mutating func write(_ bytes: [UInt8]) -> Void? {
-        self.append(contentsOf: bytes)
+        if self.isEmpty {
+            self = bytes
+        } else {
+            self.append(contentsOf: bytes)
+        }
         return ()
     }
 }
