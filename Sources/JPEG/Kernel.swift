@@ -535,10 +535,15 @@ extension JPEG.Kernel {
     /// Forward-transforms a block of eight-bit samples and quantizes it.
     ///
     /// The eight-bit form of ``ForwardTransformQuantize``: eight rows of
-    /// eight bytes, `stride` apart, and a reciprocal table in halves — 64
-    /// high halves of the multipliers, their 64 low halves, and the 64
-    /// addends. The coefficients of eight-bit samples fit sixteen bits,
-    /// which is what lets a kernel quantize sixteen to a register.
+    /// eight bytes, `stride` apart, and the table
+    /// ``JPEG/Table/Quantization/scaled`` makes — 64 multipliers, 64
+    /// scales and 64 addends, with
+    ///
+    ///     level  ==  (((magnitude + addend) * multiplier >> 13) * scale) >> 15
+    ///
+    /// The coefficients of eight-bit samples fit sixteen bits, and so
+    /// does every step of that, which is what lets a kernel quantize
+    /// sixteen to a register.
     ///
     /// The levels are written in zigzag order, the order they are coded
     /// in, where every other kernel here keeps a block in rows; the table
@@ -598,17 +603,16 @@ extension JPEG.Kernel {
                     }
                 }
                 JPEG.FDCT.transform8(.init(wide), precision: 8, into: coefficients)
-                // The reciprocal quantizer of `FDCT.quantize(_:by:into:)`,
-                // with the shift its narrowed table implies.
+                // The quotient `FDCT.quantize(_:by:into:)` makes, by the
+                // two multiplications of the scaled table.
                 var mask: UInt64 = 0
                 for z: Int in 0 ..< 64 {
                     let index: Int = JPEG.zigzag[z]
                     let coefficient: Int32 = coefficients[index]
-                    let multiplier: UInt64 =
-                        .init(reciprocals[index]) &<< 16 | .init(reciprocals[64 + index])
-                    let numerator: UInt64 =
-                        .init(coefficient.magnitude) &+ .init(reciprocals[128 + index])
-                    let magnitude: UInt64 = (numerator &* multiplier) &>> 32
+                    let numerator: UInt32 =
+                        coefficient.magnitude &+ .init(reciprocals[128 + index])
+                    let scaled: UInt32 = (numerator &* .init(reciprocals[index])) &>> 13
+                    let magnitude: UInt32 = (scaled &* .init(reciprocals[64 + index])) &>> 15
                     let level: Int16 = .init(
                         truncatingIfNeeded: coefficient < 0 ? -Int64(magnitude) : .init(magnitude)
                     )
