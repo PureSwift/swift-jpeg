@@ -262,18 +262,18 @@ seconds, and the figure is how fast this one is as a fraction of the other:
 
 | | 4:2:0 decode | 4:2:0 encode | 4:4:4 decode | 4:4:4 encode |
 | --- | --- | --- | --- | --- |
-| x86_64, AVX2 | 1.08 | 1.04 | 1.20 | 1.16 |
-| aarch64, NEON | 0.95 | 0.97 | 0.93 | 1.00 |
+| x86_64, AVX2 | 1.03 | 0.96 | 1.07 | 1.02 |
+| aarch64, NEON | 1.05 | 1.00 | 1.15 | 1.06 |
 
 Those are from one run of the CI performance job, on GitHub's hosted runners,
-where the times behind the first row were 2.6 ms against 2.8 to decode and
-2.4 ms against 2.5 to encode at 4:2:0. The ratio moves with the processor the
-runner happens to be: across runs the x86_64 figures have ranged from 0.90 to
+where the first row fell to an Intel machine and the times behind it were
+3.1 ms against 3.2 to decode and 2.7 ms against 2.6 to encode at 4:2:0. The
+ratio moves with the processor the runner happens to be: across runs the x86_64 figures have ranged from 0.90 to
 1.21, and the lowest of them is always the 4:2:0 encode on an Intel machine,
 which read 0.92 until the AVX2 forward transform was moved to sixteen-bit lanes
 and 0.96 on the same model of processor after.
-`Conformance/benchmark.floor` holds every case on both architectures at 0.90,
-and the job fails when one falls more than noise below it.
+`Conformance/benchmark.floor` holds every case on both architectures at 0.90
+or above, and the job fails when one falls more than noise below it.
 `Conformance/benchmark.sh` reproduces the comparison wherever libjpeg-turbo is
 installed.
 
@@ -281,11 +281,11 @@ Progressive files, from the same program in one run of the same job:
 
 | | 4:2:0 decode | 4:2:0 encode | 4:4:4 decode | 4:4:4 encode |
 | --- | --- | --- | --- | --- |
-| x86_64, AVX2 | 1.27 | 1.76 | 1.35 | 1.84 |
-| aarch64, NEON | 1.12 | 1.78 | 1.13 | 1.86 |
+| x86_64, AVX2 | 1.14 | 1.54 | 1.14 | 1.64 |
+| aarch64, NEON | 1.22 | 1.77 | 1.31 | 1.85 |
 
-The times behind the first of those rows were 6.3 ms against 8.0 to decode and
-9.1 ms against 16.0 to encode at 4:2:0. Before progressive files had paths of
+The times behind the first of those rows were 6.4 ms against 7.4 to decode and
+8.8 ms against 13.5 to encode at 4:2:0. Before progressive files had paths of
 their own the same comparison, on a desktop machine, gave 0.39 and 0.25.
 
 The other two samplings an image is commonly given, chroma halved across only
@@ -294,10 +294,10 @@ one sample a pixel and asked for one back:
 
 | | 4:2:2 decode | 4:2:2 encode | gray decode | gray encode |
 | --- | --- | --- | --- | --- |
-| x86_64, AVX2, baseline | 1.10 | 0.94 | 1.22 | 1.31 |
-| x86_64, AVX2, progressive | 1.28 | 1.66 | 1.29 | 1.73 |
-| aarch64, NEON, baseline | 0.96 | 0.89 | 1.08 | 1.15 |
-| aarch64, NEON, progressive | 1.12 | 1.71 | 1.21 | 1.88 |
+| x86_64, AVX2, baseline | 1.03 | 1.00 | 1.15 | 1.29 |
+| x86_64, AVX2, progressive | 1.17 | 1.59 | 1.19 | 1.61 |
+| aarch64, NEON, baseline | 1.10 | 1.02 | 1.22 | 1.21 |
+| aarch64, NEON, progressive | 1.25 | 1.83 | 1.32 | 1.86 |
 
 Before these had band paths the baseline row read, on a desktop machine, 0.35,
 0.22, 1.12 and 0.41.
@@ -311,10 +311,10 @@ SIMD to run it against. From one run:
 
 | | optimized | arithmetic | arithmetic, progressive | 12-bit | 12-bit, progressive | lossless | lossless, 16-bit |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| x86_64 decode | 1.11 | 1.02 | 1.05 | 1.14 | 1.11 | 1.24 | 1.14 |
-| x86_64 encode | 2.00 | 1.03 | 1.21 | 1.78 | 1.47 | 1.34 | 1.32 |
-| aarch64 decode | 0.94 | 0.93 | 0.95 | 1.06 | 0.98 | 1.24 | 1.10 |
-| aarch64 encode | 1.60 | 0.93 | 1.01 | 1.19 | 1.66 | 1.14 | 1.19 |
+| x86_64 decode | 1.00 | 0.97 | 0.99 | 1.01 | 0.91 | 1.03 | 0.93 |
+| x86_64 encode | 1.94 | 0.95 | 1.04 | 1.57 | 1.32 | 1.22 | 1.18 |
+| aarch64 decode | 0.94 | 1.00 | 1.03 | 1.02 | 0.96 | 1.22 | 1.08 |
+| aarch64 encode | 1.60 | 0.95 | 1.00 | 1.17 | 1.64 | 1.13 | 1.18 |
 
 When these were first measured they read from 0.12, for a lossless encode on
 aarch64, to 0.86. The floor file holds each of them at 0.90 or above now, as it holds
