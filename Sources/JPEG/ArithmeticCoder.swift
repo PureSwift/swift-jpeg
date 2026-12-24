@@ -67,6 +67,7 @@ extension JPEG.Arithmetic {
         }
 
         /// Decodes one binary decision in the given context.
+        @inline(__always)
         public mutating func decode(_ context: inout Context) -> Int {
             // Renormalize first, per D.2.6, pulling in input as needed.
             while self.a < 0x8000 {
@@ -215,6 +216,7 @@ extension JPEG.Arithmetic {
         }
 
         /// Encodes one binary decision in the given context.
+        @inline(__always)
         public mutating func encode(_ context: inout Context, _ value: Int) {
             let sense: UInt8 = context & 0x80
             let state: UInt32 = self.states[.init(context & 0x7F)]
