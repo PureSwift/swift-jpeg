@@ -8,10 +8,19 @@ extension JPEG.Arithmetic {
     /// scan proceeds. There is nothing to transmit: the decoder builds exactly
     /// the same contexts from exactly the same history.
     public struct Statistics {
-        /// 64 bins per DC table, indexed by context and magnitude.
-        public var dc: [JPEG.Table.Huffman.Key: [Context]]
+        /// 64 bins per DC table, indexed by context and magnitude, one array
+        /// for each of the sixteen tables a scan can name.
+        ///
+        /// A block takes the arrays it codes with and gives them back, and
+        /// while it has one the entry here is empty. That is what lets it
+        /// write to the array without the array being copied first: these
+        /// were once dictionaries a block read its arrays out of, which left
+        /// each array with two owners, so that every block copied 320 bytes
+        /// to write to them and hashed four keys to find them and put them
+        /// back.
+        var dc: [[Context]]
         /// 256 bins per AC table.
-        public var ac: [JPEG.Table.Huffman.Key: [Context]]
+        var ac: [[Context]]
         /// The DC context each component carries between blocks, derived from
         /// the size of its previous difference.
         public var contexts: [Int]
@@ -28,8 +37,8 @@ extension JPEG.Arithmetic {
         public var fixed: Context
 
         public init(planes: Int) {
-            self.dc = [:]
-            self.ac = [:]
+            self.dc = .init(repeating: [], count: 16)
+            self.ac = .init(repeating: [], count: 16)
             self.contexts = .init(repeating: 0, count: planes)
             self.predictors = .init(repeating: 0, count: planes)
             self.fixed = 113
@@ -37,9 +46,36 @@ extension JPEG.Arithmetic {
 
         mutating func prepare(_ scan: JPEG.Header.Scan) {
             for component: JPEG.ScanComponent in scan.components {
-                self.dc[component.dc] = .init(repeating: 0, count: 64)
-                self.ac[component.ac] = .init(repeating: 0, count: 256)
+                self.dc[component.dc.value & 15] = .init(repeating: 0, count: 64)
+                self.ac[component.ac.value & 15] = .init(repeating: 0, count: 256)
             }
+        }
+
+        /// Takes the bins of a DC table, leaving none here until they are
+        /// given back.
+        @inline(__always)
+        mutating func take(dc key: JPEG.Table.Huffman.Key) -> [Context] {
+            var taken: [Context] = []
+            swap(&taken, &self.dc[key.value & 15])
+            return taken.count == 64 ? taken : .init(repeating: 0, count: 64)
+        }
+
+        @inline(__always)
+        mutating func give(dc key: JPEG.Table.Huffman.Key, _ contexts: inout [Context]) {
+            swap(&contexts, &self.dc[key.value & 15])
+        }
+
+        /// Takes the bins of an AC table.
+        @inline(__always)
+        mutating func take(ac key: JPEG.Table.Huffman.Key) -> [Context] {
+            var taken: [Context] = []
+            swap(&taken, &self.ac[key.value & 15])
+            return taken.count == 256 ? taken : .init(repeating: 0, count: 256)
+        }
+
+        @inline(__always)
+        mutating func give(ac key: JPEG.Table.Huffman.Key, _ contexts: inout [Context]) {
+            swap(&contexts, &self.ac[key.value & 15])
         }
     }
 }
@@ -182,9 +218,7 @@ extension JPEG.Data.Spectral {
 
         if first == 0 {
         // -- the DC difference, per T.81 F.1.4.1 -----------------------------
-        var dc: [JPEG.Arithmetic.Context] = statistics.dc[component.dc] ?? .init(
-            repeating: 0, count: 64
-        )
+        var dc: [JPEG.Arithmetic.Context] = statistics.take(dc: component.dc)
         let base: Int = statistics.contexts[slot]
 
         if coder.decode(&dc[base]) != 0 {
@@ -237,7 +271,7 @@ extension JPEG.Data.Spectral {
         } else {
             statistics.contexts[slot] = 0
         }
-        statistics.dc[component.dc] = dc
+        statistics.give(dc: component.dc, &dc)
 
         self.planes[plane][x: block.x, y: block.y, z: 0] =
             .init(truncatingIfNeeded: Int(statistics.predictors[slot]) << shift)
@@ -247,51 +281,114 @@ extension JPEG.Data.Spectral {
         }
 
         // -- the AC coefficients, per T.81 F.1.4.2 ---------------------------
-        var ac: [JPEG.Arithmetic.Context] = statistics.ac[component.ac] ?? .init(
-            repeating: 0, count: 256
-        )
+        var ac: [JPEG.Arithmetic.Context] = statistics.take(ac: component.ac)
         defer {
-            statistics.ac[component.ac] = ac
+            statistics.give(ac: component.ac, &ac)
         }
+        var fixed: JPEG.Arithmetic.Context = statistics.fixed
+        defer {
+            statistics.fixed = fixed
+        }
+        let start: Int = Swift.max(first, 1)
+        let kx: Int = acConditioning.kx
 
-        var k: Int = Swift.max(first, 1)
+        try self.withCoefficients(plane: plane, block: block) {
+            (coefficients: UnsafeMutablePointer<Int16>) throws(JPEG.Failure) in
+            try ac.withUnsafeMutableBufferPointer {
+                (ac: inout UnsafeMutableBufferPointer<JPEG.Arithmetic.Context>)
+                throws(JPEG.Failure) in
+                try JPEG.zigzag.withUnsafeBufferPointer {
+                    (zigzag: UnsafeBufferPointer<Int>) throws(JPEG.Failure) in
+                    try Self.decode(
+                        arithmeticBand: coefficients, from: start, through: last,
+                        shift: shift, kx: kx, ac: ac.baseAddress!,
+                        zigzag: zigzag.baseAddress!, coder: &coder, fixed: &fixed
+                    )
+                }
+            }
+        }
+    }
+
+    /// Gives a body the 64 coefficients of a block to write to.
+    ///
+    /// A block the scan codes and the plane does not hold is decoded into
+    /// 64 zeros that are then dropped: the coder has to be taken through it
+    /// all the same, to be where the next block starts.
+    @inline(__always)
+    private mutating func withCoefficients<E>(
+        plane: Int,
+        block: (x: Int, y: Int),
+        _ body: (UnsafeMutablePointer<Int16>) throws(E) -> Void
+    ) throws(E) {
+        guard self.planes[plane].contains(x: block.x, y: block.y) else {
+            return try withUnsafeTemporaryAllocation(of: Int16.self, capacity: 64) {
+                (zeros: UnsafeMutableBufferPointer<Int16>) throws(E) in
+                zeros.initialize(repeating: 0)
+                try body(zeros.baseAddress!)
+            }
+        }
+        try self.planes[plane].withMutableBlock(x: block.x, y: block.y) {
+            (coefficients: UnsafeMutableBufferPointer<Int16>) throws(E) in
+            try body(coefficients.baseAddress!)
+        }
+    }
+
+    /// Decodes the AC coefficients of a band of one block, T.81 F.2.4.2.
+    ///
+    /// Through pointers: to the block, to the bins and to the zigzag order.
+    /// Through the plane's subscript and two arrays, each coefficient
+    /// written was a multiplication to find its block and a check that the
+    /// block was there, and each decision a check of an index.
+    @inline(__always)
+    private static func decode(
+        arithmeticBand coefficients: UnsafeMutablePointer<Int16>,
+        from start: Int,
+        through last: Int,
+        shift: Int,
+        kx: Int,
+        ac: UnsafeMutablePointer<JPEG.Arithmetic.Context>,
+        zigzag: UnsafePointer<Int>,
+        coder: inout JPEG.Arithmetic.Decoder,
+        fixed: inout JPEG.Arithmetic.Context
+    ) throws(JPEG.Failure) {
+        var k: Int = start
         while k <= last {
-            var index: Int = 3 * (k - 1)
+            var index: Int = 3 &* (k &- 1)
             if coder.decode(&ac[index]) != 0 {
                 // End of block: everything above this is zero.
                 return
             }
-            while coder.decode(&ac[index + 1]) == 0 {
-                index += 3
-                k += 1
+            while coder.decode(&ac[index &+ 1]) == 0 {
+                index &+= 3
+                k &+= 1
                 guard k <= last else {
                     throw .decoding(.invalidEntropyCodedSymbol)
                 }
             }
 
-            let sign: Int = coder.decode(&statistics.fixed)
-            index += 2
+            let sign: Int = coder.decode(&fixed)
+            index &+= 2
             var magnitude: Int = coder.decode(&ac[index])
 
             if magnitude != 0, coder.decode(&ac[index]) != 0 {
-                magnitude <<= 1
+                magnitude &<<= 1
                 // Low and high frequency coefficients get separate magnitude
                 // ladders; `kx` is where the standard divides them.
-                index = k <= acConditioning.kx ? 189 : 217
+                index = k <= kx ? 189 : 217
                 while coder.decode(&ac[index]) != 0 {
-                    magnitude <<= 1
+                    magnitude &<<= 1
                     guard magnitude != 0x8000 else {
                         throw .decoding(.invalidEntropyCodedSymbol)
                     }
-                    index += 1
+                    index &+= 1
                 }
             }
 
             var value: Int = magnitude
-            index += 14
+            index &+= 14
             var bit: Int = magnitude
             while true {
-                bit >>= 1
+                bit &>>= 1
                 guard bit != 0 else {
                     break
                 }
@@ -299,11 +396,11 @@ extension JPEG.Data.Spectral {
                     value |= bit
                 }
             }
-            value += 1
+            value &+= 1
 
-            self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]] =
-                .init(truncatingIfNeeded: (sign != 0 ? -value : value) << shift)
-            k += 1
+            coefficients[zigzag[k]] =
+                .init(truncatingIfNeeded: (sign != 0 ? 0 &- value : value) &<< shift)
+            k &+= 1
         }
     }
 
@@ -323,51 +420,79 @@ extension JPEG.Data.Spectral {
         coder: inout JPEG.Arithmetic.Decoder,
         statistics: inout JPEG.Arithmetic.Statistics
     ) throws(JPEG.Failure) {
-        var ac: [JPEG.Arithmetic.Context] = statistics.ac[component.ac] ?? .init(
-            repeating: 0, count: 256
-        )
+        var ac: [JPEG.Arithmetic.Context] = statistics.take(ac: component.ac)
         defer {
-            statistics.ac[component.ac] = ac
+            statistics.give(ac: component.ac, &ac)
+        }
+        var fixed: JPEG.Arithmetic.Context = statistics.fixed
+        defer {
+            statistics.fixed = fixed
         }
 
-        let bit: Int = 1 << approximation
-        let last: Int = band.upperBound - 1
+        try self.withCoefficients(plane: plane, block: block) {
+            (coefficients: UnsafeMutablePointer<Int16>) throws(JPEG.Failure) in
+            try ac.withUnsafeMutableBufferPointer {
+                (ac: inout UnsafeMutableBufferPointer<JPEG.Arithmetic.Context>)
+                throws(JPEG.Failure) in
+                try JPEG.zigzag.withUnsafeBufferPointer {
+                    (zigzag: UnsafeBufferPointer<Int>) throws(JPEG.Failure) in
+                    try Self.decode(
+                        arithmeticRefining: coefficients, band: band,
+                        approximation: approximation, ac: ac.baseAddress!,
+                        zigzag: zigzag.baseAddress!, coder: &coder, fixed: &fixed
+                    )
+                }
+            }
+        }
+    }
+
+    /// The refinement of one block, through pointers, for the reason
+    /// `decode(arithmeticBand:…)` gives.
+    @inline(__always)
+    private static func decode(
+        arithmeticRefining coefficients: UnsafeMutablePointer<Int16>,
+        band: Range<Int>,
+        approximation: Int,
+        ac: UnsafeMutablePointer<JPEG.Arithmetic.Context>,
+        zigzag: UnsafePointer<Int>,
+        coder: inout JPEG.Arithmetic.Decoder,
+        fixed: inout JPEG.Arithmetic.Context
+    ) throws(JPEG.Failure) {
+        let bit: Int = 1 &<< approximation
+        let last: Int = band.upperBound &- 1
         var settled: Int = last
-        while settled > 0,
-            self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[settled]] == 0
-        {
-            settled -= 1
+        while settled > 0, coefficients[zigzag[settled]] == 0 {
+            settled &-= 1
         }
 
         var k: Int = band.lowerBound
         while k <= last {
-            var index: Int = 3 * (k - 1)
+            var index: Int = 3 &* (k &- 1)
             if k > settled, coder.decode(&ac[index]) != 0 {
                 return
             }
             while true {
-                let held: Int = .init(
-                    self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]]
-                )
+                let at: Int = zigzag[k]
+                let held: Int = .init(coefficients[at])
                 if held != 0 {
-                    if coder.decode(&ac[index + 2]) != 0 {
-                        self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]] =
-                            .init(truncatingIfNeeded: held < 0 ? held - bit : held + bit)
+                    if coder.decode(&ac[index &+ 2]) != 0 {
+                        coefficients[at] =
+                            .init(truncatingIfNeeded: held < 0 ? held &- bit : held &+ bit)
                     }
                     break
                 }
-                if coder.decode(&ac[index + 1]) != 0 {
-                    self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]] =
-                        .init(truncatingIfNeeded: coder.decode(&statistics.fixed) != 0 ? -bit : bit)
+                if coder.decode(&ac[index &+ 1]) != 0 {
+                    coefficients[at] =
+                        .init(truncatingIfNeeded: coder.decode(&fixed) != 0 ? 0 &- bit : bit)
                     break
                 }
-                index += 3
-                k += 1
+                index &+= 3
+                k &+= 1
                 guard k <= last else {
                     throw .decoding(.invalidEntropyCodedSymbol)
                 }
             }
-            k += 1
+            k &+= 1
         }
     }
 }
