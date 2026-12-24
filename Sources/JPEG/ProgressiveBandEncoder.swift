@@ -183,8 +183,8 @@ extension JPEG.BandEncoder {
         let first: Int
         /// How many blocks a row of it holds.
         let pitch: Int
-        /// How many blocks of it one MCU holds, across and down alike.
-        let sampling: Int
+        /// How many blocks of it one MCU holds, across and down.
+        let sampling: (x: Int, y: Int)
         /// The blocks a scan of this plane alone covers.
         let alone: (x: Int, y: Int)
     }
@@ -399,23 +399,37 @@ extension JPEG.BandEncoder {
         options: JPEG.EncodeOptions,
         stream: inout Destination
     ) throws(JPEG.Failure) -> Bool where Destination: JPEG.Bytestream.Destination {
-        let luma: Int
+        // One component: the caller's samples if they are gray, and the
+        // luma of its pixels if they are not and no chroma is wanted.
+        let color: Bool = !format.isGray && options.subsampling != .gray
+        let luma: (x: Int, y: Int)
         switch options.subsampling {
-        case .s444: luma = 1
-        case .s420: luma = 2
-        default:    return false
+        case _ where !color:    luma = (1, 1)
+        case .s444, .gray:      luma = (1, 1)
+        case .s422:             luma = (2, 1)
+        case .s420:             luma = (2, 2)
         }
 
         let process: JPEG.Process = .progressive(coding: .huffman, differential: false)
         let unit: JPEG.Component.Sampling = .init(x: 1, y: 1)
-        let layout: JPEG.Layout<JPEG.Common> = try .init(
-            format: .ycc(1, 2, 3, precision: 8),
-            process: process,
-            width: width,
-            height: height,
-            sampling: [options.subsampling.luma, unit, unit],
-            selectors: [0, 1, 1]
-        )
+        let layout: JPEG.Layout<JPEG.Common> = color
+            ? try .init(
+                format: .ycc(1, 2, 3, precision: 8),
+                process: process,
+                width: width,
+                height: height,
+                sampling: [options.subsampling.luma, unit, unit],
+                selectors: [0, 1, 1]
+            )
+            : try .init(
+                format: .y(1, precision: 8),
+                process: process,
+                width: width,
+                height: height,
+                sampling: [unit],
+                selectors: [0]
+            )
+        let components: Int = color ? 3 : 1
 
         // The tables `Planar.compress` chooses for a process that is not
         // baseline, whose factors may pass 255. Tables with one that does
@@ -426,7 +440,9 @@ extension JPEG.BandEncoder {
         let chromaQuanta: JPEG.Table.Quantization =
             .standard(.chrominance, quality: options.quality, target: 1, baseline: false)
         quanta[0] = lumaQuanta
-        quanta[1] = chromaQuanta
+        if color {
+            quanta[1] = chromaQuanta
+        }
         guard
         let lumaReciprocal: [UInt16] = lumaQuanta.scaled,
         let chromaReciprocal: [UInt16] = chromaQuanta.scaled
@@ -457,12 +473,12 @@ extension JPEG.BandEncoder {
         )
         var planes: [Blocks] = []
         var count: Int = 0
-        for plane: Int in 0 ..< 3 {
+        for plane: Int in 0 ..< components {
             let blocks: (x: Int, y: Int) = layout.blocks(plane: plane)
             planes.append(.init(
                 first: count,
                 pitch: blocks.x,
-                sampling: plane == 0 ? luma : 1,
+                sampling: plane == 0 ? luma : (1, 1),
                 alone: layout.blocks(plane: plane, scan: single)
             ))
             count += blocks.x * blocks.y
@@ -491,10 +507,11 @@ extension JPEG.BandEncoder {
         lumaReciprocal.withUnsafeBufferPointer { lumaR in
         chromaReciprocal.withUnsafeBufferPointer { chromaR in
         withUnsafeTemporaryAllocation(
-            of: UInt8.self, capacity: Bands.bytes(luma: luma, mcus: mcus)
+            of: UInt8.self,
+            capacity: Bands.bytes(luma: luma, color: color, format: format, mcus: mcus)
         ) { storage in
             let bands: Bands = .init(
-                storage: storage.baseAddress!, luma: luma, mcus: mcus,
+                storage: storage.baseAddress!, luma: luma, color: color, mcus: mcus,
                 width: width, height: height, pixels: pixels, stride: stride, format: format
             )
             let lumaR: UnsafePointer<UInt16> = lumaR.baseAddress!
@@ -502,14 +519,18 @@ extension JPEG.BandEncoder {
             for row: Int in 0 ..< mcus.y {
                 bands.load(row: row)
                 for column: Int in 0 ..< mcus.x {
-                    for v: Int in 0 ..< luma {
-                        for h: Int in 0 ..< luma {
-                            let at: Int = (row * luma + v) * planes[0].pitch + column * luma + h
+                    for v: Int in 0 ..< luma.y {
+                        for h: Int in 0 ..< luma.x {
+                            let at: Int =
+                                (row * luma.y + v) * planes[0].pitch + column * luma.x + h
                             masks[at] = forward(
-                                bands.luma + (v * 8 * bands.lumaPitch + (column * luma + h) * 8),
+                                bands.luma + (v * 8 * bands.lumaPitch + (column * luma.x + h) * 8),
                                 bands.lumaPitch, lumaR, levels + 64 * at
                             )
                         }
+                    }
+                    guard color else {
+                        continue
                     }
                     let cb: Int = planes[1].first + row * mcus.x + column
                     masks[cb] = forward(
@@ -541,7 +562,7 @@ extension JPEG.BandEncoder {
             case .sequential:           return false
             }
             let interleaved: Bool = indices.count > 1
-            guard interleaved ? dc && indices == [0, 1, 2] : true else {
+            guard interleaved ? dc && color && indices == [0, 1, 2] : true else {
                 return false
             }
             // The scripts written here keep to two slots, the first plane
@@ -583,11 +604,11 @@ extension JPEG.BandEncoder {
                 if dc {
                     for plane: Int in interleaved ? 0 ..< 3 : indices[0] ..< indices[0] + 1 {
                         let blocks: Blocks = planes[plane]
-                        let sampling: Int = interleaved ? blocks.sampling : 1
-                        for v: Int in 0 ..< sampling {
-                            for h: Int in 0 ..< sampling {
+                        let sampling: (x: Int, y: Int) = interleaved ? blocks.sampling : (1, 1)
+                        for v: Int in 0 ..< sampling.y {
+                            for h: Int in 0 ..< sampling.x {
                                 let at: Int = blocks.first
-                                    + (y * sampling + v) * blocks.pitch + x * sampling + h
+                                    + (y * sampling.y + v) * blocks.pitch + x * sampling.x + h
                                 let level: Int32 = .init(levels[64 * at])
                                 if refining {
                                     raw = raw &<< 1 | UInt64((level >> Int32(approximation)) & 1)
