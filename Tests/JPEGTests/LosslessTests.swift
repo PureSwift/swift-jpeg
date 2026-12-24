@@ -232,7 +232,110 @@ struct LosslessTests {
                     }
                 }
                 #expect(wrong == 0, "\(label)")
+
+                // The pixels as one array. From the rows it is the array
+                // they were decoded into, kept, and from the walk it is put
+                // together from the planes: the same samples either way.
+                #expect(fromRows.whole != nil, "\(label)")
+                #expect(fromWalk.whole == nil, "\(label)")
+                #expect(
+                    fromRows.rectangular().values == fromWalk.rectangular().values, "\(label)"
+                )
+                #expect(
+                    fromRows.rectangular().values == fromRows.planar().interleaved().values,
+                    "\(label)"
+                )
+                // And not kept past a write to a plane.
+                var written: JPEG.Data.Lossless<JPEG.Common> = fromRows
+                written[0][x: 1, y: 1] ^= 1
+                #expect(written.whole == nil)
+                #expect(
+                    written.rectangular().values == written.planar().interleaved().values,
+                    "\(label)"
+                )
+                #expect(written.rectangular().values != fromRows.rectangular().values)
+
+                // And straight to pixels, which makes no planes for a file
+                // like this one when the rows are on and makes them as
+                // ever when they are not.
+                for rows: Bool in [true, false] {
+                    JPEG.LosslessRows.isEnabled = rows
+                    defer { JPEG.LosslessRows.isEnabled = true }
+                    let pixels: JPEG.Data.Rectangular<JPEG.Common> =
+                        try JPEG.Data.Lossless<JPEG.Common>.pixels(walked)
+                    #expect(pixels.values == fromWalk.rectangular().values, "\(label)")
+                    #expect(pixels.width == width && pixels.height == height)
+                    #expect(pixels.stride == image.planes.count)
+                }
             }
+        }
+    }
+
+    /// `pixels(_:)` decodes a file of one whole scan without making planes,
+    /// and has to make them after all if the file goes on. A second scan,
+    /// of the first component alone, is written into the planes, so they
+    /// have to hold what the first scan decoded by then: the other two
+    /// components come from nowhere else.
+    ///
+    /// There is no encoder that writes such a file, so one is put together:
+    /// the scan of a gray image, with its table, set after the scan of a
+    /// color one whose first component has the same name.
+    @Test(arguments: [8, 12])
+    func pixelsOfTwoScans(_ precision: Int) throws {
+        let (width, height): (Int, Int) = (37, 23)
+        let (color, values): (JPEG.Data.Lossless<JPEG.Common>, [UInt16]) =
+            try Self.image(precision: precision, width: width, height: height)
+        let second: [UInt16] = (0 ..< width * height).map {
+            .init(($0 &* 40503 >> 3) & ((1 << precision) - 1))
+        }
+        let gray: JPEG.Data.Lossless<JPEG.Common> = .init(
+            layout: try .init(
+                format: .y(82, precision: precision),
+                process: .lossless(coding: .huffman, differential: false),
+                width: width,
+                height: height,
+                sampling: [.init(x: 1, y: 1)],
+                selectors: [0]
+            ),
+            values: second
+        )
+
+        func encoded(_ image: JPEG.Data.Lossless<JPEG.Common>) throws -> [UInt8] {
+            var bytes: [UInt8] = []
+            try image.compress(stream: &bytes, predictor: .horizontal)
+            return bytes
+        }
+        // Where a file's first Huffman table segment starts, by walking its
+        // segments, which all carry their length until the scan.
+        func tables(of bytes: [UInt8]) throws -> Int {
+            var i: Int = 2
+            while i + 3 < bytes.count, bytes[i] == 0xFF, bytes[i + 1] != 0xC4 {
+                try #require(bytes[i + 1] != 0xDA)
+                i += 2 + (Int(bytes[i + 2]) << 8 | Int(bytes[i + 3]))
+            }
+            return i
+        }
+        let first: [UInt8] = try encoded(color)
+        let other: [UInt8] = try encoded(gray)
+        let spliced: [UInt8] = first.dropLast(2) + other[try tables(of: other)...]
+
+        // What it is: the gray image where the first component was, and
+        // the color one's other two.
+        var expected: [UInt16] = values
+        for index: Int in 0 ..< width * height {
+            expected[3 * index] = second[index]
+        }
+
+        for rows: Bool in [true, false] {
+            JPEG.LosslessRows.isEnabled = rows
+            defer { JPEG.LosslessRows.isEnabled = true }
+            let whole: JPEG.Data.Lossless<JPEG.Common> = try .decompress(spliced)
+            #expect(whole.rectangular().values == expected, "rows \(rows)")
+            #expect(whole.whole == nil)
+            #expect(
+                try JPEG.Data.Lossless<JPEG.Common>.pixels(spliced).values == expected,
+                "rows \(rows)"
+            )
         }
     }
 
