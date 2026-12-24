@@ -243,7 +243,18 @@ struct DecodeTests {
     ///
     /// One file at a time: which decoder runs is a global switch, and two
     /// of these at once would each be flipping it under the other.
-    @Test(.serialized, arguments: ["gray", "full", "subsampled", "wide", "restarts", "aligned"])
+    @Test(
+        .serialized,
+        arguments: [
+            "gray", "full", "subsampled", "wide", "restarts", "aligned",
+            // And the scans of a progressive file, whose AC scans the scan
+            // loop reads with the loops written for them. These are
+            // compared the same way and damaged the same way, from the
+            // first scan on, so that the damage falls in every kind of scan
+            // and in the headers between them.
+            "progressive", "progressive-gray",
+        ]
+    )
     func directSequentialDecoderAgrees(_ name: String) throws {
         let bytes: [UInt8] = try Self.resource(name, "jpg")
 
@@ -277,6 +288,9 @@ struct DecodeTests {
         var start: Int = 0
         for i: Int in 0 ..< bytes.count - 1 where bytes[i] == 0xFF && bytes[i + 1] == 0xDA {
             start = i + 2 + (Int(bytes[i + 2]) << 8 | Int(bytes[i + 3]))
+            if name.hasPrefix("progressive") {
+                break
+            }
         }
         try #require(start > 0 && start < bytes.count - 2)
 
