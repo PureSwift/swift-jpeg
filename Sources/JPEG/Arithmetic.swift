@@ -142,6 +142,31 @@ extension JPEG {
         (qe: 0x59EB, lps: 112, mps: 111, exchange: true ),
         (qe: 0x5A1D, lps: 113, mps: 113, exchange: false),
         ]
+
+        /// The same table with each state in one word: the estimate in the
+        /// low sixteen bits, where to go after the more probable symbol in
+        /// the next eight, and in the eight after those where to go after
+        /// the less probable one with the exchange in the bit above it,
+        /// which is the bit a context keeps its sense in. So the context
+        /// that follows either symbol is a shift and an exclusive-or with
+        /// the sense.
+        ///
+        /// In memory that is never freed, since the coder reads it through a
+        /// pointer for every decision it makes, and through an array that is
+        /// a check of the index and a look at whether the array has been
+        /// made yet.
+        ///
+        /// Written once, before anything can read it, and never again: that
+        /// is what the compiler is told it cannot see for itself.
+        nonisolated(unsafe) static let packed: UnsafePointer<UInt32> = {
+            let table: UnsafeMutablePointer<UInt32> = .allocate(capacity: 128)
+            table.initialize(repeating: 0, count: 128)
+            for (index, state): (Int, State) in JPEG.Arithmetic.states.enumerated() {
+                let less: UInt32 = .init(state.lps) | (state.exchange ? 0x80 : 0)
+                table[index] = .init(state.qe) | .init(state.mps) << 16 | less << 24
+            }
+            return .init(table)
+        }()
     }
 }
 
