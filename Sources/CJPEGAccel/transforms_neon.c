@@ -204,49 +204,142 @@ void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
     store_words(d, precision, samples);
 }
 
-/* `idct_pass` for four lanes whose rows four to seven are zero.
+/* The sums of `idct_sums4`, below, for four lanes whose rows four to seven
+ * are zero.
  *
  * Every term of the pass that has one of those rows as a factor is zero,
  * and this is the pass with those terms left out: the same products and the
  * same sums of what remains, so the same integers, by nine multiplications
  * where the pass has fourteen. `d6` gone, `e2` is `e1`; `d4` gone, `ex` is
  * `e0`; and of the odd half only what `d1` and `d3` reach is left. */
-static inline void idct_sparse4(int32x4_t d0, int32x4_t d1, int32x4_t d2,
-                                int32x4_t d3, int32x4_t *r, int drop) {
-    const int32x4_t rounding = vdupq_n_s32(1 << (drop - 1));
-    const int32x4_t shift = vdupq_n_s32(-drop);
-
+static inline void idct_sparse_sums4(int32x4_t d0, int32x4_t d1, int32x4_t d2,
+                                     int32x4_t d3, int32x4_t rounding,
+                                     int32x4_t *s) {
     const int32x4_t e1 = vmulq_n_s32(d2, FIX_0_541196100);
-    const int32x4_t e3 = vaddq_s32(e1, vmulq_n_s32(d2, FIX_0_765366865));
-    const int32x4_t e0 = vshlq_n_s32(d0, CONST_BITS);
+    const int32x4_t e3 = vmlaq_n_s32(e1, d2, FIX_0_765366865);
+    const int32x4_t e0 = vaddq_s32(vshlq_n_s32(d0, CONST_BITS), rounding);
 
-    const int32x4_t t10 = vaddq_s32(vaddq_s32(e0, e3), rounding);
-    const int32x4_t t13 = vaddq_s32(vsubq_s32(e0, e3), rounding);
-    const int32x4_t t11 = vaddq_s32(vaddq_s32(e0, e1), rounding);
-    const int32x4_t t12 = vaddq_s32(vsubq_s32(e0, e1), rounding);
+    const int32x4_t t10 = vaddq_s32(e0, e3);
+    const int32x4_t t13 = vsubq_s32(e0, e3);
+    const int32x4_t t11 = vaddq_s32(e0, e1);
+    const int32x4_t t12 = vsubq_s32(e0, e1);
 
     const int32x4_t z5 = vmulq_n_s32(vaddq_s32(d3, d1), FIX_1_175875602);
-    const int32x4_t z1 = vmulq_n_s32(d1, -FIX_0_899976223);
-    const int32x4_t z2 = vmulq_n_s32(d3, -FIX_2_562915447);
-    const int32x4_t z3 = vaddq_s32(vmulq_n_s32(d3, -FIX_1_961570560), z5);
-    const int32x4_t z4 = vaddq_s32(vmulq_n_s32(d1, -FIX_0_390180644), z5);
+    const int32x4_t z3 = vmlsq_n_s32(z5, d3, FIX_1_961570560);
+    const int32x4_t z4 = vmlsq_n_s32(z5, d1, FIX_0_390180644);
 
-    const int32x4_t o0 = vaddq_s32(z1, z3);
-    const int32x4_t o1 = vaddq_s32(z2, z4);
+    const int32x4_t o0 = vmlsq_n_s32(z3, d1, FIX_0_899976223);
+    const int32x4_t o1 = vmlsq_n_s32(z4, d3, FIX_2_562915447);
     const int32x4_t o2 =
-        vaddq_s32(vmulq_n_s32(d3, FIX_3_072711026), vaddq_s32(z2, z3));
+        vmlaq_n_s32(z3, d3, FIX_3_072711026 - FIX_2_562915447);
     const int32x4_t o3 =
-        vaddq_s32(vmulq_n_s32(d1, FIX_1_501321110), vaddq_s32(z1, z4));
+        vmlaq_n_s32(z4, d1, FIX_1_501321110 - FIX_0_899976223);
 
-    r[0] = vshlq_s32(vaddq_s32(t10, o3), shift);
-    r[7] = vshlq_s32(vsubq_s32(t10, o3), shift);
-    r[1] = vshlq_s32(vaddq_s32(t11, o2), shift);
-    r[6] = vshlq_s32(vsubq_s32(t11, o2), shift);
-    r[2] = vshlq_s32(vaddq_s32(t12, o1), shift);
-    r[5] = vshlq_s32(vsubq_s32(t12, o1), shift);
-    r[3] = vshlq_s32(vaddq_s32(t13, o0), shift);
-    r[4] = vshlq_s32(vsubq_s32(t13, o0), shift);
+    s[0] = vaddq_s32(t10, o3);
+    s[7] = vsubq_s32(t10, o3);
+    s[1] = vaddq_s32(t11, o2);
+    s[6] = vsubq_s32(t11, o2);
+    s[2] = vaddq_s32(t12, o1);
+    s[5] = vsubq_s32(t12, o1);
+    s[3] = vaddq_s32(t13, o0);
+    s[4] = vsubq_s32(t13, o0);
 }
+
+/* The eight sums of `idct_pass` for four lanes, each with its rounding in
+ * it and its bits not yet dropped.
+ *
+ * They are the pass's integers. A sum of 32-bit products that wraps is the
+ * same sum however its terms are grouped, so the terms are grouped for the
+ * fewest instructions: a product is added to what it is added to by the
+ * instruction that forms it, the two products a pair of rows shares are
+ * one product of a difference of constants, and the rounding goes in once
+ * for each pair of outputs and not once for each. That is 36 instructions
+ * for four lanes where the pass has 60 for eight halves of them. */
+static inline void idct_sums4(const int32x4_t *d, int32x4_t rounding,
+                              int32x4_t *s) {
+    const int32x4_t e1 = vmulq_n_s32(vaddq_s32(d[2], d[6]), FIX_0_541196100);
+    const int32x4_t e2 = vmlsq_n_s32(e1, d[6], FIX_1_847759065);
+    const int32x4_t e3 = vmlaq_n_s32(e1, d[2], FIX_0_765366865);
+    const int32x4_t e0 = vaddq_s32(
+        vshlq_n_s32(vaddq_s32(d[0], d[4]), CONST_BITS), rounding);
+    const int32x4_t ex = vaddq_s32(
+        vshlq_n_s32(vsubq_s32(d[0], d[4]), CONST_BITS), rounding);
+
+    const int32x4_t t10 = vaddq_s32(e0, e3);
+    const int32x4_t t13 = vsubq_s32(e0, e3);
+    const int32x4_t t11 = vaddq_s32(ex, e2);
+    const int32x4_t t12 = vsubq_s32(ex, e2);
+
+    const int32x4_t z3 = vaddq_s32(d[7], d[3]);
+    const int32x4_t z4 = vaddq_s32(d[5], d[1]);
+    const int32x4_t z5 = vmulq_n_s32(vaddq_s32(z3, z4), FIX_1_175875602);
+    const int32x4_t y3 = vmlsq_n_s32(z5, z3, FIX_1_961570560);
+    const int32x4_t y4 = vmlsq_n_s32(z5, z4, FIX_0_390180644);
+
+    const int32x4_t o0 = vmlsq_n_s32(
+        vmlaq_n_s32(y3, d[7], FIX_0_298631336 - FIX_0_899976223),
+        d[1], FIX_0_899976223);
+    const int32x4_t o1 = vmlsq_n_s32(
+        vmlaq_n_s32(y4, d[5], FIX_2_053119869 - FIX_2_562915447),
+        d[3], FIX_2_562915447);
+    const int32x4_t o2 = vmlsq_n_s32(
+        vmlaq_n_s32(y3, d[3], FIX_3_072711026 - FIX_2_562915447),
+        d[5], FIX_2_562915447);
+    const int32x4_t o3 = vmlsq_n_s32(
+        vmlaq_n_s32(y4, d[1], FIX_1_501321110 - FIX_0_899976223),
+        d[7], FIX_0_899976223);
+
+    s[0] = vaddq_s32(t10, o3);
+    s[7] = vsubq_s32(t10, o3);
+    s[1] = vaddq_s32(t11, o2);
+    s[6] = vsubq_s32(t11, o2);
+    s[2] = vaddq_s32(t12, o1);
+    s[5] = vsubq_s32(t12, o1);
+    s[3] = vaddq_s32(t13, o0);
+    s[4] = vsubq_s32(t13, o0);
+}
+
+/* Transpose eight rows of eight words. */
+static inline void transpose8_words(int16x8_t *r) {
+    const int16x8_t a0 = vtrn1q_s16(r[0], r[1]);
+    const int16x8_t a1 = vtrn2q_s16(r[0], r[1]);
+    const int16x8_t a2 = vtrn1q_s16(r[2], r[3]);
+    const int16x8_t a3 = vtrn2q_s16(r[2], r[3]);
+    const int16x8_t a4 = vtrn1q_s16(r[4], r[5]);
+    const int16x8_t a5 = vtrn2q_s16(r[4], r[5]);
+    const int16x8_t a6 = vtrn1q_s16(r[6], r[7]);
+    const int16x8_t a7 = vtrn2q_s16(r[6], r[7]);
+
+    const int32x4_t b0 =
+        vtrn1q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2));
+    const int32x4_t b2 =
+        vtrn2q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2));
+    const int32x4_t b1 =
+        vtrn1q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3));
+    const int32x4_t b3 =
+        vtrn2q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3));
+    const int32x4_t b4 =
+        vtrn1q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6));
+    const int32x4_t b6 =
+        vtrn2q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6));
+    const int32x4_t b5 =
+        vtrn1q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7));
+    const int32x4_t b7 =
+        vtrn2q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7));
+
+#define JOIN(which, x, y) \
+    vreinterpretq_s16_s64(which(vreinterpretq_s64_s32(x), vreinterpretq_s64_s32(y)))
+    r[0] = JOIN(vtrn1q_s64, b0, b4);
+    r[4] = JOIN(vtrn2q_s64, b0, b4);
+    r[1] = JOIN(vtrn1q_s64, b1, b5);
+    r[5] = JOIN(vtrn2q_s64, b1, b5);
+    r[2] = JOIN(vtrn1q_s64, b2, b6);
+    r[6] = JOIN(vtrn2q_s64, b2, b6);
+    r[3] = JOIN(vtrn1q_s64, b3, b7);
+    r[7] = JOIN(vtrn2q_s64, b3, b7);
+#undef JOIN
+}
+
 
 /* Four levels by their factors. A level is a signed word and a factor an
  * unsigned one, so each is widened its own way and the product taken in 32
@@ -255,18 +348,29 @@ static inline int32x4_t dequantize4(int16x4_t level, uint16x4_t factor) {
     return vmulq_s32(vmovl_s16(level), vreinterpretq_s32_u32(vmovl_u16(factor)));
 }
 
-/* Dequantizes a block and runs both passes on it, leaving its rows in `d`.
+/* Dequantizes a block and runs both passes on it, leaving its rows in `w`
+ * as words, each a sample less its level shift and times four.
  *
  * Nearly half the blocks of a photograph that have anything but a DC term
  * have nothing outside their first four rows and columns, the low
  * frequencies. For those the first pass has four lanes to do and not eight,
  * the other four being zero before it and after, and each pass is
- * `idct_sparse4`: under half the work of the two full passes, for the same
- * integers. A block is tested for it by the bits of its levels, which are
- * in registers already. */
+ * `idct_sparse_sums4`: under half the work of the two full passes, for the
+ * same integers. A block is tested for it by the bits of its levels, which
+ * are in registers already.
+ *
+ * The second pass drops eighteen bits of a 32-bit sum, and what is left is
+ * fourteen. The first sixteen go by a narrowing shift, which makes words of
+ * the sums; the block is turned back as eight registers of words and not
+ * sixteen of 32-bit lanes; and the last two go where the samples are
+ * clamped and stored, by a shift there. A shift of sixteen and then of two
+ * is a shift of eighteen. */
 static inline void dequantize_passes(const int16_t *JPEG_NONNULL levels,
                                      const uint16_t *JPEG_NONNULL factors,
-                                     v8 *d) {
+                                     int16x8_t *w) {
+    const int32x4_t first = vdupq_n_s32(1 << (CONST_BITS - PASS_BITS - 1));
+    const int32x4_t second = vdupq_n_s32(1 << (CONST_BITS + PASS_BITS + 2));
+
     int16x8_t level[8];
     for (int i = 0; i < 8; i++) {
         level[i] = vld1q_s16(levels + i * 8);
@@ -279,47 +383,80 @@ static inline void dequantize_passes(const int16_t *JPEG_NONNULL levels,
     if ((vgetq_lane_u64(upper, 1) | vgetq_lane_u64(lower, 0) |
          vgetq_lane_u64(lower, 1)) == 0) {
         int32x4_t c[8];
-        idct_sparse4(
+        idct_sparse_sums4(
             dequantize4(vget_low_s16(level[0]), vld1_u16(factors)),
             dequantize4(vget_low_s16(level[1]), vld1_u16(factors + 8)),
             dequantize4(vget_low_s16(level[2]), vld1_u16(factors + 16)),
             dequantize4(vget_low_s16(level[3]), vld1_u16(factors + 24)),
-            c, CONST_BITS - PASS_BITS);
+            first, c);
+        for (int i = 0; i < 8; i++) {
+            c[i] = vshrq_n_s32(c[i], CONST_BITS - PASS_BITS);
+        }
         /* The block transposed has its first four rows in `c`, the low half
          * of each from rows zero to three and the high from four to seven,
          * and nothing in its last four. */
         transpose4(&c[0], &c[1], &c[2], &c[3]);
         transpose4(&c[4], &c[5], &c[6], &c[7]);
         int32x4_t low[8], high[8];
-        idct_sparse4(c[0], c[1], c[2], c[3], low, CONST_BITS + PASS_BITS + 3);
-        idct_sparse4(c[4], c[5], c[6], c[7], high, CONST_BITS + PASS_BITS + 3);
+        idct_sparse_sums4(c[0], c[1], c[2], c[3], second, low);
+        idct_sparse_sums4(c[4], c[5], c[6], c[7], second, high);
         for (int i = 0; i < 8; i++) {
-            d[i].lo = low[i];
-            d[i].hi = high[i];
+            w[i] = vcombine_s16(vshrn_n_s32(low[i], 16),
+                                vshrn_n_s32(high[i], 16));
         }
     } else {
+        int32x4_t low[8], high[8], a[8], b[8];
+        v8 d[8];
         for (int i = 0; i < 8; i++) {
             const uint16x8_t factor = vld1q_u16(factors + i * 8);
-            d[i].lo = dequantize4(vget_low_s16(level[i]), vget_low_u16(factor));
-            d[i].hi = dequantize4(vget_high_s16(level[i]), vget_high_u16(factor));
+            low[i] = dequantize4(vget_low_s16(level[i]), vget_low_u16(factor));
+            high[i] = dequantize4(vget_high_s16(level[i]), vget_high_u16(factor));
         }
-        idct_pass(d, CONST_BITS - PASS_BITS);
+        idct_sums4(low, first, a);
+        idct_sums4(high, first, b);
+        for (int i = 0; i < 8; i++) {
+            d[i].lo = vshrq_n_s32(a[i], CONST_BITS - PASS_BITS);
+            d[i].hi = vshrq_n_s32(b[i], CONST_BITS - PASS_BITS);
+        }
         transpose8(d);
-        idct_pass(d, CONST_BITS + PASS_BITS + 3);
+        for (int i = 0; i < 8; i++) {
+            low[i] = d[i].lo;
+            high[i] = d[i].hi;
+        }
+        idct_sums4(low, second, a);
+        idct_sums4(high, second, b);
+        for (int i = 0; i < 8; i++) {
+            w[i] = vcombine_s16(vshrn_n_s32(a[i], 16), vshrn_n_s32(b[i], 16));
+        }
     }
-    transpose8(d);
+    transpose8_words(w);
 }
 
 /* Dequantizes and transforms in one call, as `jpeg_accel_dequantize_idct8_avx2`
  * does: the levels are widened and multiplied in the registers the transform
- * then works in, and never stored between. */
+ * then works in, and never stored between.
+ *
+ * A sample is clamped before its level shift is added and not after, to
+ * the shift either side of zero, which is the same sample and is in words
+ * at every precision: the shift of sixteen bits is 32768, and added to a
+ * word as an unsigned one it wraps to where it should be. */
 void jpeg_accel_dequantize_idct8_neon(const int16_t *JPEG_NONNULL levels,
                                       const uint16_t *JPEG_NONNULL factors,
                                       int32_t precision,
                                       uint16_t *JPEG_NONNULL samples) {
-    v8 d[8];
-    dequantize_passes(levels, factors, d);
-    store_words(d, precision, samples);
+    int16x8_t w[8];
+    dequantize_passes(levels, factors, w);
+
+    const int32_t half = (int32_t)1 << (precision - 1);
+    const int16x8_t least = vdupq_n_s16((int16_t)-half);
+    const int16x8_t most = vdupq_n_s16((int16_t)(half - 1));
+    const uint16x8_t shift = vdupq_n_u16((uint16_t)half);
+    for (int i = 0; i < 8; i++) {
+        const int16x8_t sample =
+            vminq_s16(vmaxq_s16(vshrq_n_s16(w[i], 2), least), most);
+        vst1q_u16(samples + i * 8,
+                  vaddq_u16(vreinterpretq_u16_s16(sample), shift));
+    }
 }
 
 /* One 8-point forward transform across the eight rows. */
@@ -493,22 +630,21 @@ uint64_t jpeg_accel_nonzero_mask_neon(const int16_t *JPEG_NONNULL block) {
 /* Dequantize and inverse-transform to eight rows of bytes, written where
  * they belong: the eight-bit form a band decoder wants.
  *
- * The passes are the ones above. The store narrows twice with saturation,
- * to a signed word and then an unsigned byte, which clamps to 0...255 as
- * the sixteen-bit form's min and narrowing do. */
+ * The passes are the ones above. The level shift goes in times four, as
+ * the words are, with saturation; and the narrowing shift that drops the
+ * last two bits saturates to a byte, which is the clamp to 0...255. A word
+ * the addition saturates is one whose sample is far above 255 either way. */
 void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
                                             const uint16_t *JPEG_NONNULL factors,
                                             uint8_t *JPEG_NONNULL rows,
                                             ptrdiff_t stride) {
-    v8 d[8];
-    dequantize_passes(levels, factors, d);
+    int16x8_t w[8];
+    dequantize_passes(levels, factors, w);
 
-    const int32x4_t shift = vdupq_n_s32(128);
+    const int16x8_t shift = vdupq_n_s16(128 << 2);
     for (int i = 0; i < 8; i++) {
-        const int16x8_t words =
-            vcombine_s16(vqmovn_s32(vaddq_s32(d[i].lo, shift)),
-                         vqmovn_s32(vaddq_s32(d[i].hi, shift)));
-        vst1_u8(rows + i * stride, vqmovun_s16(words));
+        vst1_u8(rows + i * stride,
+                vqshrun_n_s16(vqaddq_s16(w[i], shift), 2));
     }
 }
 
@@ -553,47 +689,6 @@ static const uint8_t zigzag_high[8][16] = {
     { 52,  53,  54,  55,  40,  41,  26,  27,  12,  13, 255, 255,  14,  15,  28,  29},
     { 42,  43,  56,  57,  58,  59,  44,  45,  30,  31,  46,  47,  60,  61,  62,  63},
 };
-
-/* Transpose eight rows of eight words. */
-static inline void transpose8_words(int16x8_t *r) {
-    const int16x8_t a0 = vtrn1q_s16(r[0], r[1]);
-    const int16x8_t a1 = vtrn2q_s16(r[0], r[1]);
-    const int16x8_t a2 = vtrn1q_s16(r[2], r[3]);
-    const int16x8_t a3 = vtrn2q_s16(r[2], r[3]);
-    const int16x8_t a4 = vtrn1q_s16(r[4], r[5]);
-    const int16x8_t a5 = vtrn2q_s16(r[4], r[5]);
-    const int16x8_t a6 = vtrn1q_s16(r[6], r[7]);
-    const int16x8_t a7 = vtrn2q_s16(r[6], r[7]);
-
-    const int32x4_t b0 =
-        vtrn1q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2));
-    const int32x4_t b2 =
-        vtrn2q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2));
-    const int32x4_t b1 =
-        vtrn1q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3));
-    const int32x4_t b3 =
-        vtrn2q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3));
-    const int32x4_t b4 =
-        vtrn1q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6));
-    const int32x4_t b6 =
-        vtrn2q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6));
-    const int32x4_t b5 =
-        vtrn1q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7));
-    const int32x4_t b7 =
-        vtrn2q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7));
-
-#define JOIN(which, x, y) \
-    vreinterpretq_s16_s64(which(vreinterpretq_s64_s32(x), vreinterpretq_s64_s32(y)))
-    r[0] = JOIN(vtrn1q_s64, b0, b4);
-    r[4] = JOIN(vtrn2q_s64, b0, b4);
-    r[1] = JOIN(vtrn1q_s64, b1, b5);
-    r[5] = JOIN(vtrn2q_s64, b1, b5);
-    r[2] = JOIN(vtrn1q_s64, b2, b6);
-    r[6] = JOIN(vtrn2q_s64, b2, b6);
-    r[3] = JOIN(vtrn1q_s64, b3, b7);
-    r[7] = JOIN(vtrn2q_s64, b3, b7);
-#undef JOIN
-}
 
 /* Eight sums rounded to nearest and brought back to words, as each pass
  * drops its bits.
