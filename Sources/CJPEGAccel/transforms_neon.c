@@ -173,14 +173,10 @@ static inline void idct_pass(v8 *d, int drop) {
     d[4] = r4; d[5] = r5; d[6] = r6; d[7] = r7;
 }
 
-void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
-                           int32_t precision, uint16_t *JPEG_NONNULL samples) {
-    v8 d[8];
-    for (int i = 0; i < 8; i++) {
-        d[i].lo = vld1q_s32(coefficients + i * 8);
-        d[i].hi = vld1q_s32(coefficients + i * 8 + 4);
-    }
-
+/* The two passes and the store, on coefficients already in registers: what
+ * the plain kernel and the dequantizing one share. */
+static inline void idct8_body(v8 *d, int32_t precision,
+                              uint16_t *JPEG_NONNULL samples) {
     idct_pass(d, CONST_BITS - PASS_BITS);
     transpose8(d);
     idct_pass(d, CONST_BITS + PASS_BITS + 3);
@@ -197,6 +193,39 @@ void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
         vst1q_u16(samples + i * 8,
                   vcombine_u16(vqmovun_s32(lo), vqmovun_s32(hi)));
     }
+}
+
+void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
+                           int32_t precision, uint16_t *JPEG_NONNULL samples) {
+    v8 d[8];
+    for (int i = 0; i < 8; i++) {
+        d[i].lo = vld1q_s32(coefficients + i * 8);
+        d[i].hi = vld1q_s32(coefficients + i * 8 + 4);
+    }
+    idct8_body(d, precision, samples);
+}
+
+/* Dequantizes and transforms in one call, as `jpeg_accel_dequantize_idct8_avx2`
+ * does: the levels are widened and multiplied in the registers the transform
+ * then works in, and never stored between. A level is a signed word and a
+ * factor an unsigned one, so each is widened its own way and the product
+ * taken in 32 bits, which it fits. */
+void jpeg_accel_dequantize_idct8_neon(const int16_t *JPEG_NONNULL levels,
+                                      const uint16_t *JPEG_NONNULL factors,
+                                      int32_t precision,
+                                      uint16_t *JPEG_NONNULL samples) {
+    v8 d[8];
+    for (int i = 0; i < 8; i++) {
+        const int16x8_t level = vld1q_s16(levels + i * 8);
+        const uint16x8_t factor = vld1q_u16(factors + i * 8);
+        d[i].lo = vmulq_s32(
+            vmovl_s16(vget_low_s16(level)),
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(factor))));
+        d[i].hi = vmulq_s32(
+            vmovl_high_s16(level),
+            vreinterpretq_s32_u32(vmovl_high_u16(factor)));
+    }
+    idct8_body(d, precision, samples);
 }
 
 /* One 8-point forward transform across the eight rows. */
@@ -277,6 +306,94 @@ void jpeg_accel_fdct8_neon(const uint16_t *JPEG_NONNULL samples,
         vst1q_s32(coefficients + i * 8, d[i].lo);
         vst1q_s32(coefficients + i * 8 + 4, d[i].hi);
     }
+}
+
+/* Four coefficients to four levels: `(|c| + addend) * multiplier >> 32`,
+ * with the coefficient's sign put back. The widening multiply gives the
+ * 64-bit products whole, and the narrowing shift takes their high halves. A
+ * level always fits a word, being no larger than its coefficient, and the
+ * narrowing saturates as the AVX2 kernel's pack does.
+ *
+ * The sign of zero is zero, so a coefficient of zero gives a level of zero
+ * whatever its addend and multiplier come to. With the tables the engine
+ * makes they come to zero anyway; the mask is there so that this is the
+ * stated formula for any table, as the AVX2 kernel is. */
+static inline int16x4_t quantize4(int32x4_t c, uint32x4_t multiplier,
+                                  uint32x4_t addend) {
+    const uint32x4_t numerator =
+        vaddq_u32(vreinterpretq_u32_s32(vabsq_s32(c)), addend);
+    const uint32x4_t magnitude = vcombine_u32(
+        vshrn_n_u64(vmull_u32(vget_low_u32(numerator), vget_low_u32(multiplier)),
+                    32),
+        vshrn_n_u64(vmull_high_u32(numerator, multiplier), 32));
+    const int32x4_t kept =
+        vreinterpretq_s32_u32(vandq_u32(magnitude, vtstq_s32(c, c)));
+    const int32x4_t sign = vshrq_n_s32(c, 31);
+    return vqmovn_s32(vsubq_s32(veorq_s32(kept, sign), sign));
+}
+
+/* Transforms and quantizes in one call, as `jpeg_accel_fdct8_quantize_avx2`
+ * does: the transform exactly as `jpeg_accel_fdct8_neon` runs it, on rows
+ * read `stride` samples apart, and the levels out as words. */
+void jpeg_accel_fdct8_quantize_neon(const uint16_t *JPEG_NONNULL samples,
+                                    intptr_t stride, int32_t precision,
+                                    const uint32_t *JPEG_NONNULL multipliers,
+                                    const uint32_t *JPEG_NONNULL addends,
+                                    int16_t *JPEG_NONNULL levels) {
+    const int32x4_t level = vdupq_n_s32(1 << (precision - 1));
+
+    v8 d[8];
+    for (int i = 0; i < 8; i++) {
+        uint16x8_t raw = vld1q_u16(samples + i * stride);
+        d[i].lo = vsubq_s32(
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(raw))), level);
+        d[i].hi = vsubq_s32(
+            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(raw))), level);
+    }
+
+    transpose8(d);
+    fdct_pass(d, CONST_BITS - PASS_BITS, PASS_BITS);
+    transpose8(d);
+    fdct_pass(d, CONST_BITS + PASS_BITS + SCALE_BITS, -(PASS_BITS + SCALE_BITS));
+
+    for (int i = 0; i < 8; i++) {
+        vst1q_s16(levels + i * 8,
+                  vcombine_s16(quantize4(d[i].lo, vld1q_u32(multipliers + i * 8),
+                                         vld1q_u32(addends + i * 8)),
+                               quantize4(d[i].hi,
+                                         vld1q_u32(multipliers + i * 8 + 4),
+                                         vld1q_u32(addends + i * 8 + 4))));
+    }
+}
+
+/* Which of eight rows of words are not zero, a bit to each in order. Each
+ * word that is not zero becomes a byte holding the bit of its place in its
+ * row, two rows to a register; adding neighbours three times over then
+ * leaves each row's eight bits in one byte, and the eight bytes in order in
+ * half a register. */
+static inline uint64_t nonzero_rows(const uint16x8_t *rows) {
+    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128,
+                                        1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t weight = vld1q_u8(weights);
+    uint8x16_t marks[4];
+    for (int i = 0; i < 4; i++) {
+        marks[i] = vandq_u8(
+            vuzp1q_u8(
+                vreinterpretq_u8_u16(vtstq_u16(rows[2 * i], rows[2 * i])),
+                vreinterpretq_u8_u16(vtstq_u16(rows[2 * i + 1], rows[2 * i + 1]))),
+            weight);
+    }
+    const uint8x16_t fours =
+        vpaddq_u8(vpaddq_u8(marks[0], marks[1]), vpaddq_u8(marks[2], marks[3]));
+    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(fours, fours)), 0);
+}
+
+uint64_t jpeg_accel_nonzero_mask_neon(const int16_t *JPEG_NONNULL block) {
+    uint16x8_t rows[8];
+    for (int i = 0; i < 8; i++) {
+        rows[i] = vreinterpretq_u16_s16(vld1q_s16(block + i * 8));
+    }
+    return nonzero_rows(rows);
 }
 
 /* Dequantize and inverse-transform to eight rows of bytes, written where
@@ -590,24 +707,7 @@ uint64_t jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL sample
         vst1q_u16((uint16_t *)(levels + i * 8), rows[i]);
     }
 
-    /* The mask. Each level that is not zero becomes a byte holding the bit
-     * of its place in its row, two rows to a register; adding neighbours
-     * three times over then leaves each row's eight bits in one byte, and
-     * the eight bytes in order in half a register. */
-    static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128,
-                                        1, 2, 4, 8, 16, 32, 64, 128};
-    const uint8x16_t weight = vld1q_u8(weights);
-    uint8x16_t marks[4];
-    for (int i = 0; i < 4; i++) {
-        marks[i] = vandq_u8(
-            vuzp1q_u8(
-                vreinterpretq_u8_u16(vtstq_u16(rows[2 * i], rows[2 * i])),
-                vreinterpretq_u8_u16(vtstq_u16(rows[2 * i + 1], rows[2 * i + 1]))),
-            weight);
-    }
-    const uint8x16_t fours =
-        vpaddq_u8(vpaddq_u8(marks[0], marks[1]), vpaddq_u8(marks[2], marks[3]));
-    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(fours, fours)), 0);
+    return nonzero_rows(rows);
 }
 
 #else
@@ -620,6 +720,27 @@ void jpeg_accel_idct8_neon(const int32_t *JPEG_NONNULL coefficients,
 void jpeg_accel_fdct8_neon(const uint16_t *JPEG_NONNULL samples,
                            int32_t precision, int32_t *JPEG_NONNULL coefficients) {
     (void)samples; (void)precision; (void)coefficients;
+}
+
+void jpeg_accel_dequantize_idct8_neon(const int16_t *JPEG_NONNULL levels,
+                                      const uint16_t *JPEG_NONNULL factors,
+                                      int32_t precision,
+                                      uint16_t *JPEG_NONNULL samples) {
+    (void)levels; (void)factors; (void)precision; (void)samples;
+}
+
+void jpeg_accel_fdct8_quantize_neon(const uint16_t *JPEG_NONNULL samples,
+                                    intptr_t stride, int32_t precision,
+                                    const uint32_t *JPEG_NONNULL multipliers,
+                                    const uint32_t *JPEG_NONNULL addends,
+                                    int16_t *JPEG_NONNULL levels) {
+    (void)samples; (void)stride; (void)precision; (void)multipliers;
+    (void)addends; (void)levels;
+}
+
+uint64_t jpeg_accel_nonzero_mask_neon(const int16_t *JPEG_NONNULL block) {
+    (void)block;
+    return 0;
 }
 
 void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
