@@ -202,45 +202,63 @@ extension Instance {
                 return self.fail("pitch \(pitch) is smaller than one row")
             }
 
+            // The samples are read from the image's own array, and what
+            // does not change from one pixel to the next is found once.
+            // `image[x:y:_]` says the same thing and costs a call into
+            // another module for every sample, a generic one, which has to
+            // look up what type it is being called on each time: that was
+            // most of the time this function took.
             let shift: Int = precision - 8
+            let width: Int = image.width
+            let planes: Int = image.stride
+            let stored: Bool
+            if case .rgb = image.layout.format {
+                stored = true
+            } else {
+                stored = false
+            }
+            let opaque: Sample = store(UInt16((1 << precision) - 1))
+            image.values.withUnsafeBufferPointer { (values: UnsafeBufferPointer<UInt16>) in
             for y: Int in 0 ..< image.height {
                 let row: UnsafeMutablePointer<Sample> = dstBuf + y * stride
-                for x: Int in 0 ..< image.width {
+                for x: Int in 0 ..< width {
                     let pixel: UnsafeMutablePointer<Sample> = row + x * format.size
+                    let base: Int = (y * width + x) * planes
 
                     if format.isGray {
-                        pixel[0] = store(image[x: x, y: y, 0])
+                        pixel[0] = store(values[base])
                         continue
                     }
 
-                    if case .rgb = image.layout.format {
+                    if stored {
                         // Stored as RGB, so the samples are already what the
                         // caller wants at full width — no narrowing, no
                         // transform, nothing lost.
-                        pixel[format.red] = store(image[x: x, y: y, 0])
-                        pixel[format.green] = store(image[x: x, y: y, 1])
-                        pixel[format.blue] = store(image[x: x, y: y, 2])
+                        pixel[format.red] = store(values[base])
+                        pixel[format.green] = store(values[base + 1])
+                        pixel[format.blue] = store(values[base + 2])
                         if let alpha: Int = format.alpha {
-                            pixel[alpha] = store(UInt16((1 << precision) - 1))
+                            pixel[alpha] = opaque
                         }
                         continue
                     }
 
-                    let color: JPEG.RGB = image.stride == 1
-                        ? .init(.init(truncatingIfNeeded: image[x: x, y: y, 0] >> UInt16(shift)))
+                    let color: JPEG.RGB = planes == 1
+                        ? .init(.init(truncatingIfNeeded: values[base] >> UInt16(shift)))
                         : JPEG.YCbCr(
-                            y: .init(truncatingIfNeeded: image[x: x, y: y, 0] >> UInt16(shift)),
-                            cb: .init(truncatingIfNeeded: image[x: x, y: y, 1] >> UInt16(shift)),
-                            cr: .init(truncatingIfNeeded: image[x: x, y: y, 2] >> UInt16(shift))
+                            y: .init(truncatingIfNeeded: values[base] >> UInt16(shift)),
+                            cb: .init(truncatingIfNeeded: values[base + 1] >> UInt16(shift)),
+                            cr: .init(truncatingIfNeeded: values[base + 2] >> UInt16(shift))
                         ).rgb
 
                     pixel[format.red] = store(UInt16(color.r) << UInt16(shift))
                     pixel[format.green] = store(UInt16(color.g) << UInt16(shift))
                     pixel[format.blue] = store(UInt16(color.b) << UInt16(shift))
                     if let alpha: Int = format.alpha {
-                        pixel[alpha] = store(UInt16((1 << precision) - 1))
+                        pixel[alpha] = opaque
                     }
                 }
+            }
             }
             return 0
         } catch {
