@@ -358,14 +358,21 @@ extension JPEG.Data.Spectral {
         coder: inout JPEG.Arithmetic.Decoder,
         fixed: inout JPEG.Arithmetic.Context
     ) throws(JPEG.Failure) {
+        // The coder's interval, as this loop's own for as long as it runs:
+        // see `JPEG.Arithmetic.Decoder.Registers`.
+        //
+        // Put back where the loop ends. Where it throws they are not, and
+        // need not be: nothing is decoded with a coder after that.
+        var coding: JPEG.Arithmetic.Decoder.Registers = coder.registers
         var k: Int = start
         while k <= last {
             var index: Int = 3 &* (k &- 1)
-            if coder.decode(&ac[index]) != 0 {
+            if coding.decode(&ac[index], from: &coder) != 0 {
                 // End of block: everything above this is zero.
+                coder.registers = coding
                 return
             }
-            while coder.decode(&ac[index &+ 1]) == 0 {
+            while coding.decode(&ac[index &+ 1], from: &coder) == 0 {
                 index &+= 3
                 k &+= 1
                 guard k <= last else {
@@ -373,16 +380,16 @@ extension JPEG.Data.Spectral {
                 }
             }
 
-            let sign: Int = coder.decode(&fixed)
+            let sign: Int = coding.decode(&fixed, from: &coder)
             index &+= 2
-            var magnitude: Int = coder.decode(&ac[index])
+            var magnitude: Int = coding.decode(&ac[index], from: &coder)
 
-            if magnitude != 0, coder.decode(&ac[index]) != 0 {
+            if magnitude != 0, coding.decode(&ac[index], from: &coder) != 0 {
                 magnitude &<<= 1
                 // Low and high frequency coefficients get separate magnitude
                 // ladders; `kx` is where the standard divides them.
                 index = k <= kx ? 189 : 217
-                while coder.decode(&ac[index]) != 0 {
+                while coding.decode(&ac[index], from: &coder) != 0 {
                     magnitude &<<= 1
                     guard magnitude != 0x8000 else {
                         throw .decoding(.invalidEntropyCodedSymbol)
@@ -399,7 +406,7 @@ extension JPEG.Data.Spectral {
                 guard bit != 0 else {
                     break
                 }
-                if coder.decode(&ac[index]) != 0 {
+                if coding.decode(&ac[index], from: &coder) != 0 {
                     value |= bit
                 }
             }
@@ -409,6 +416,7 @@ extension JPEG.Data.Spectral {
                 .init(truncatingIfNeeded: (sign != 0 ? 0 &- value : value) &<< shift)
             k &+= 1
         }
+        coder.registers = coding
     }
 
     /// Decodes one more bit of each coefficient of a band, T.81 G.1.3.3.
@@ -465,6 +473,12 @@ extension JPEG.Data.Spectral {
         coder: inout JPEG.Arithmetic.Decoder,
         fixed: inout JPEG.Arithmetic.Context
     ) throws(JPEG.Failure) {
+        // The coder's interval, as this loop's own for as long as it runs:
+        // see `JPEG.Arithmetic.Decoder.Registers`.
+        //
+        // Put back where the loop ends. Where it throws they are not, and
+        // need not be: nothing is decoded with a coder after that.
+        var coding: JPEG.Arithmetic.Decoder.Registers = coder.registers
         let bit: Int = 1 &<< approximation
         let last: Int = band.upperBound &- 1
         var settled: Int = last
@@ -475,22 +489,23 @@ extension JPEG.Data.Spectral {
         var k: Int = band.lowerBound
         while k <= last {
             var index: Int = 3 &* (k &- 1)
-            if k > settled, coder.decode(&ac[index]) != 0 {
+            if k > settled, coding.decode(&ac[index], from: &coder) != 0 {
+                coder.registers = coding
                 return
             }
             while true {
                 let at: Int = zigzag[k]
                 let held: Int = .init(coefficients[at])
                 if held != 0 {
-                    if coder.decode(&ac[index &+ 2]) != 0 {
+                    if coding.decode(&ac[index &+ 2], from: &coder) != 0 {
                         coefficients[at] =
                             .init(truncatingIfNeeded: held < 0 ? held &- bit : held &+ bit)
                     }
                     break
                 }
-                if coder.decode(&ac[index &+ 1]) != 0 {
+                if coding.decode(&ac[index &+ 1], from: &coder) != 0 {
                     coefficients[at] =
-                        .init(truncatingIfNeeded: coder.decode(&fixed) != 0 ? 0 &- bit : bit)
+                        .init(truncatingIfNeeded: coding.decode(&fixed, from: &coder) != 0 ? 0 &- bit : bit)
                     break
                 }
                 index &+= 3
@@ -501,5 +516,6 @@ extension JPEG.Data.Spectral {
             }
             k &+= 1
         }
+        coder.registers = coding
     }
 }
