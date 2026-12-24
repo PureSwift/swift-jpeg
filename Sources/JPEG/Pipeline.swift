@@ -760,6 +760,150 @@ extension JPEG.BandEncoder {
         return entries
     }
 
+    /// Bits on their way into an entropy coded segment.
+    ///
+    /// `BitstreamWriter.Sink` again, for a coder that owns its buffer, with
+    /// two differences that matter to a loop this hot. It lets 64 bits
+    /// gather before any go out, where the sink sends 32, so the test that
+    /// decides whether to write — which no processor can guess — is failed
+    /// half as often. And a block codes through a copy of it held in
+    /// locals, so the accumulator is not loaded and stored at every code.
+    ///
+    /// `free` counts the bits of the accumulator not yet used; the bits
+    /// waiting are the low `64 - free` of it, and what lies above them is
+    /// left over from earlier and is shifted out before it could be
+    /// written.
+    struct Bits {
+        var accumulator: UInt64
+        var free: Int
+        var cursor: UnsafeMutablePointer<UInt8>
+
+        init(cursor: UnsafeMutablePointer<UInt8>) {
+            self.accumulator = 0
+            self.free = 64
+            self.cursor = cursor
+        }
+
+        /// The most a block can write, in bytes: 2048 bits, as
+        /// `BitstreamWriter.Sink.capacity` reckons them, on top of 63
+        /// waiting, every byte of it stuffed.
+        static var capacity: Int { 528 }
+
+        /// Appends the low `count` bits of `value`, which must have no
+        /// others set. At least one and at most 32.
+        @inline(__always)
+        mutating func write(_ value: UInt64, count: Int) {
+            self.free &-= count
+            guard self.free < 0 else {
+                self.accumulator = self.accumulator &<< UInt64(count) | value
+                return
+            }
+            // Not all of it fits. What does fills the accumulator, which
+            // goes out whole, and the rest starts the next.
+            let over: Int = 0 &- self.free
+            let word: UInt64 =
+                self.accumulator &<< UInt64(count &- over) | value &>> UInt64(over)
+            self.accumulator = value
+            self.free = 64 &- over
+            // The stuffing test `BitstreamWriter.drain()` makes of four
+            // bytes, made of eight.
+            if (~word &- 0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080 == 0 {
+                UnsafeMutableRawPointer(self.cursor)
+                    .storeBytes(of: word.bigEndian, as: UInt64.self)
+                self.cursor += 8
+            } else {
+                self.cursor = Self.stuff(word, bits: 64, at: self.cursor)
+            }
+        }
+
+        /// Writes the low `bits` bits of `word`, a multiple of eight, a
+        /// byte at a time with a zero after each `0xFF`, and returns where
+        /// it stopped.
+        ///
+        /// A function of values and not a method. Called on the writer, it
+        /// would take the writer's address, and a writer whose address has
+        /// been taken is kept in memory for good — the one thing a block's
+        /// copy of it is made to avoid.
+        @inline(never)
+        static func stuff(
+            _ word: UInt64,
+            bits: Int,
+            at cursor: UnsafeMutablePointer<UInt8>
+        ) -> UnsafeMutablePointer<UInt8> {
+            var cursor: UnsafeMutablePointer<UInt8> = cursor
+            var left: Int = bits
+            while left >= 8 {
+                left &-= 8
+                let byte: UInt8 = .init(truncatingIfNeeded: word &>> UInt64(left))
+                cursor.pointee = byte
+                cursor += 1
+                if byte == 0xFF {
+                    cursor.pointee = 0x00
+                    cursor += 1
+                }
+            }
+            return cursor
+        }
+
+        /// Pads to a whole byte with ones and writes out every bit held,
+        /// which is what ends an entropy coded segment.
+        mutating func finish() {
+            var held: Int = 64 &- self.free
+            let remainder: Int = held & 7
+            if remainder > 0 {
+                let padding: Int = 8 &- remainder
+                self.accumulator = self.accumulator &<< UInt64(padding)
+                    | ((1 &<< UInt64(padding)) &- 1)
+                held &+= padding
+            }
+            self.cursor = Self.stuff(self.accumulator, bits: held, at: self.cursor)
+            self.accumulator = 0
+            self.free = 64
+        }
+    }
+
+    /// Codes one coefficient after a run of zeros, the long way: a code
+    /// for each sixteen zeros, then the code for what is left of the run
+    /// and the coefficient's category, then its amplitude.
+    ///
+    /// Few coefficients come here, and this is kept out of the loop that
+    /// codes the rest so that what it needs is not held in registers the
+    /// loop could use. The writer comes and goes by value for the reason
+    /// ``Bits/stuff(_:bits:at:)`` gives.
+    @inline(never)
+    static func encode(
+        _ value: Int,
+        after run: Int,
+        ac: UnsafePointer<UInt32>,
+        to bits: Bits
+    ) throws(JPEG.Failure) -> Bits {
+        var bits: Bits = bits
+        var run: Int = run
+        while run >= 16 {
+            let zrl: UInt32 = ac[0xF0]
+            guard zrl >> 16 > 0 else {
+                throw .encoding(.unencodableSymbol(0xF0))
+            }
+            bits.write(.init(zrl & 0xFFFF), count: .init(zrl >> 16))
+            run -= 16
+        }
+        let amplitude: (category: Int, bits: UInt16) =
+            JPEG.BitstreamWriter.amplitude(of: value)
+        guard amplitude.category <= 15 else {
+            throw .encoding(.coefficientOutOfRange(value))
+        }
+        let symbol: Int = run << 4 | amplitude.category
+        let entry: UInt32 = ac[symbol]
+        guard entry >> 16 > 0 else {
+            throw .encoding(.unencodableSymbol(.init(truncatingIfNeeded: symbol)))
+        }
+        bits.write(
+            .init((entry & 0xFFFF) &<< UInt32(amplitude.category) | .init(amplitude.bits)),
+            count: .init(entry >> 16) &+ amplitude.category
+        )
+        return bits
+    }
+
     /// Codes one block, whose levels are in zigzag order and whose `mask`
     /// has a bit set for each that is not zero, as the transform kernel
     /// leaves them.
@@ -776,9 +920,16 @@ extension JPEG.BandEncoder {
         dc: UnsafePointer<UInt32>,
         ac: UnsafePointer<UInt32>,
         shortcuts: UnsafePointer<UInt32>,
-        to sink: inout JPEG.BitstreamWriter.Sink,
+        to destination: inout Bits,
         predictor: inout Int32
     ) throws(JPEG.Failure) {
+        // Written through the pointer it is reached by, the writer would
+        // be loaded and stored at every code. A copy is a set of locals
+        // the optimizer keeps in registers, and goes back when the block
+        // is done. A block that throws leaves the writer as it was, and
+        // what it had written is abandoned with the file.
+        var bits: Bits = destination
+
         let first: Int32 = .init(levels[0])
         let difference: Int = .init(first &- predictor)
         predictor = first
@@ -792,9 +943,9 @@ extension JPEG.BandEncoder {
         guard entry >> 16 > 0 else {
             throw .encoding(.unencodableSymbol(.init(truncatingIfNeeded: amplitude.category)))
         }
-        sink.write(
-            (entry & 0xFFFF) &<< UInt32(amplitude.category) | .init(amplitude.bits),
-            count: .init(entry >> 16) + amplitude.category
+        bits.write(
+            .init((entry & 0xFFFF) &<< UInt32(amplitude.category) | .init(amplitude.bits)),
+            count: .init(entry >> 16) &+ amplitude.category
         )
 
         // The AC coefficients that are not zero.
@@ -804,41 +955,23 @@ extension JPEG.BandEncoder {
         while mask != 0 {
             let z: Int = mask.trailingZeroBitCount
             mask &= mask &- 1
-            var run: Int = z &- next
+            let run: Int = z &- next
             next = z &+ 1
             let value: Int = .init(levels[z])
 
-            // Within 31 of zero after fewer than 16 zeros: one lookup.
-            if run < 16, UInt(bitPattern: value &+ 31) < 63 {
-                let shortcut: UInt32 = shortcuts[run &<< 6 | (value &+ 32)]
+            // Within 31 of zero after fewer than 16 zeros: one lookup. The
+            // two conditions are one test, of a number that is under 64
+            // only if both its parts are.
+            let offset: UInt = .init(bitPattern: value &+ 32)
+            if offset | UInt(bitPattern: run) &<< 2 < 64 {
+                let shortcut: UInt32 = shortcuts[run &<< 6 | Int(bitPattern: offset)]
                 if shortcut != 0 {
-                    sink.write(shortcut &>> 5, count: .init(shortcut & 31))
+                    bits.write(.init(shortcut &>> 5), count: .init(shortcut & 31))
                     continue
                 }
             }
 
-            while run >= 16 {
-                let zrl: UInt32 = ac[0xF0]
-                guard zrl >> 16 > 0 else {
-                    throw .encoding(.unencodableSymbol(0xF0))
-                }
-                sink.write(zrl & 0xFFFF, count: .init(zrl >> 16))
-                run -= 16
-            }
-            let amplitude: (category: Int, bits: UInt16) =
-                JPEG.BitstreamWriter.amplitude(of: value)
-            guard amplitude.category <= 15 else {
-                throw .encoding(.coefficientOutOfRange(value))
-            }
-            let symbol: Int = run << 4 | amplitude.category
-            let entry: UInt32 = ac[symbol]
-            guard entry >> 16 > 0 else {
-                throw .encoding(.unencodableSymbol(.init(truncatingIfNeeded: symbol)))
-            }
-            sink.write(
-                (entry & 0xFFFF) &<< UInt32(amplitude.category) | .init(amplitude.bits),
-                count: .init(entry >> 16) + amplitude.category
-            )
+            bits = try Self.encode(value, after: run, ac: ac, to: bits)
         }
 
         if next < 64 {
@@ -846,8 +979,9 @@ extension JPEG.BandEncoder {
             guard entry >> 16 > 0 else {
                 throw .encoding(.unencodableSymbol(0x00))
             }
-            sink.write(entry & 0xFFFF, count: .init(entry >> 16))
+            bits.write(.init(entry & 0xFFFF), count: .init(entry >> 16))
         }
+        destination = bits
     }
 
     /// Encodes pixels to a baseline file, if this is an image it takes.
@@ -943,13 +1077,7 @@ extension JPEG.BandEncoder {
         // The most a row of MCUs can come to, and room for the padding and
         // the marker that may follow it.
         let blocks: Int = luma * luma + 2
-        let reserve: Int = mcus.x * blocks * JPEG.BitstreamWriter.Sink.capacity
-            + mcus.x * 16 + 64
-        var capacity: Int = reserve + (width * height) / 4
-        var output: UnsafeMutablePointer<UInt8> = .allocate(capacity: capacity)
-        defer {
-            output.deallocate()
-        }
+        let reserve: Int = mcus.x * blocks * Self.Bits.capacity + mcus.x * 16 + 64
 
         let convert: JPEG.Kernel.ForwardColorTransformBytes =
             JPEG.Kernel.forwardColorTransformBytes
@@ -969,6 +1097,30 @@ extension JPEG.BandEncoder {
             Self.shortcuts(of: $0)
         }
 
+        // The file is written where it will stay: into the storage of the
+        // array that is handed to the destination, which an empty array
+        // takes without copying. How long the file will be is not known
+        // until it is written, so the array is made with room for a guess
+        // — four bits a sample, which few images reach — and if a row of
+        // MCUs might not fit in what is left the attempt is dropped and
+        // made again with twice the room. A second attempt costs the whole
+        // encode over again, which is why the guess is a generous one. On
+        // a system with virtual memory the pages of a large array that are
+        // never written are never touched; a small file is copied out of
+        // its array at the end, so that it does not keep several times
+        // its own size.
+        var capacity: Int = head.count + reserve + (width * height) / 2
+        var file: [UInt8] = []
+        var failed: Bool = false
+        var overflowed: Bool = false
+        repeat {
+        overflowed = false
+        file = .init(unsafeUninitializedCapacity: capacity) {
+            (buffer: inout UnsafeMutableBufferPointer<UInt8>, initialized: inout Int) in
+        let output: UnsafeMutablePointer<UInt8> = buffer.baseAddress!
+        head.withUnsafeBufferPointer {
+            output.update(from: $0.baseAddress!, count: $0.count)
+        }
         var used: Int = 0
         do throws(JPEG.Failure) {
         try lumaDC.encoder().withUnsafeEntries { (lumaDC) throws(JPEG.Failure) in
@@ -1000,24 +1152,18 @@ extension JPEG.BandEncoder {
             let lumaR: UnsafePointer<UInt16> = lumaR.baseAddress!
             let chromaR: UnsafePointer<UInt16> = chromaR.baseAddress!
 
-            var sink: JPEG.BitstreamWriter.Sink = .init(
-                accumulator: 0, count: 0, cursor: output
-            )
+            var sink: Self.Bits = .init(cursor: output + head.count)
             var predictors: (Int32, Int32, Int32) = (0, 0, 0)
             var index: Int = 0
             var phase: Int = 0
             let units: Int = mcus.x * mcus.y
 
             for row: Int in 0 ..< mcus.y {
-                // Room for this row, whatever it holds.
-                let held: Int = sink.cursor - output
-                if held + reserve > capacity {
-                    capacity = Swift.max(2 * capacity, held + reserve)
-                    let grown: UnsafeMutablePointer<UInt8> = .allocate(capacity: capacity)
-                    grown.update(from: output, count: held)
-                    output.deallocate()
-                    output = grown
-                    sink.cursor = grown + held
+                // Room for this row, whatever it holds, or the attempt
+                // is over.
+                guard (sink.cursor - output) + reserve <= capacity else {
+                    overflowed = true
+                    break
                 }
 
                 // The band: this row of MCUs as samples. Rows below the
@@ -1115,8 +1261,13 @@ extension JPEG.BandEncoder {
                     }
                 }
             }
-            sink.finish()
-            used = sink.cursor - output
+            if !overflowed {
+                sink.finish()
+                // T.81 B.2.1: the end of the image.
+                sink.cursor[0] = 0xFF
+                sink.cursor[1] = 0xD9
+                used = (sink.cursor - output) + 2
+            }
         }
         }
         }
@@ -1128,19 +1279,27 @@ extension JPEG.BandEncoder {
         }
         }
         } catch {
-            // A symbol the standard tables cannot code. Eight-bit samples
-            // do not produce one, but if they did the tiers know what to
-            // do about it, and nothing has been written.
+            failed = true
+        }
+        initialized = failed || overflowed ? 0 : used
+        }
+        capacity *= 2
+        } while overflowed && !failed
+
+        // A symbol the standard tables cannot code. Eight-bit samples do
+        // not produce one, but if they did the tiers know what to do about
+        // it, and nothing has been written.
+        guard !failed else {
             return false
         }
-
-        guard
-        stream.write(head) != nil,
-        stream.write(.init(UnsafeBufferPointer(start: output, count: used))) != nil
-        else {
+        if file.count < 1 << 16, file.count < file.capacity / 2 {
+            // From its bytes and not from the array, which would be
+            // the same storage again.
+            file = file.withUnsafeBufferPointer { .init($0) }
+        }
+        guard stream.write(file) != nil else {
             throw .encoding(.unsupportedProcess(.baseline))
         }
-        try stream.format(marker: .end)
         return true
     }
 }
