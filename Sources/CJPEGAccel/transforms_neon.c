@@ -318,9 +318,9 @@ void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
 /* The forward transform and the quantizer in one, from eight rows of bytes:
  * what a band encoder wants of a block.
  *
- * The passes are the ones above. The coefficients of eight-bit samples fit
- * sixteen bits, so each row is narrowed to words and divided by its
- * factors there, as a multiplication by a reciprocal that comes in halves
+ * The passes are `fdct_pass_words`, below. Each row of coefficients is
+ * divided by its factors, as a multiplication by a reciprocal that comes
+ * in halves
  * `h` and `l`: with `n` the magnitude plus an addend,
  *
  *     (n * (h << 16 | l)) >> 32  ==  (n * h + ((n * l) >> 16)) >> 16
@@ -361,29 +361,154 @@ static inline uint16x4_t quantize4(uint16x4_t n, uint16x4_t high,
                        16);
 }
 
+/* Transpose eight rows of eight words. */
+static inline void transpose8_words(int16x8_t *r) {
+    const int16x8_t a0 = vtrn1q_s16(r[0], r[1]);
+    const int16x8_t a1 = vtrn2q_s16(r[0], r[1]);
+    const int16x8_t a2 = vtrn1q_s16(r[2], r[3]);
+    const int16x8_t a3 = vtrn2q_s16(r[2], r[3]);
+    const int16x8_t a4 = vtrn1q_s16(r[4], r[5]);
+    const int16x8_t a5 = vtrn2q_s16(r[4], r[5]);
+    const int16x8_t a6 = vtrn1q_s16(r[6], r[7]);
+    const int16x8_t a7 = vtrn2q_s16(r[6], r[7]);
+
+    const int32x4_t b0 =
+        vtrn1q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2));
+    const int32x4_t b2 =
+        vtrn2q_s32(vreinterpretq_s32_s16(a0), vreinterpretq_s32_s16(a2));
+    const int32x4_t b1 =
+        vtrn1q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3));
+    const int32x4_t b3 =
+        vtrn2q_s32(vreinterpretq_s32_s16(a1), vreinterpretq_s32_s16(a3));
+    const int32x4_t b4 =
+        vtrn1q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6));
+    const int32x4_t b6 =
+        vtrn2q_s32(vreinterpretq_s32_s16(a4), vreinterpretq_s32_s16(a6));
+    const int32x4_t b5 =
+        vtrn1q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7));
+    const int32x4_t b7 =
+        vtrn2q_s32(vreinterpretq_s32_s16(a5), vreinterpretq_s32_s16(a7));
+
+#define JOIN(which, x, y) \
+    vreinterpretq_s16_s64(which(vreinterpretq_s64_s32(x), vreinterpretq_s64_s32(y)))
+    r[0] = JOIN(vtrn1q_s64, b0, b4);
+    r[4] = JOIN(vtrn2q_s64, b0, b4);
+    r[1] = JOIN(vtrn1q_s64, b1, b5);
+    r[5] = JOIN(vtrn2q_s64, b1, b5);
+    r[2] = JOIN(vtrn1q_s64, b2, b6);
+    r[6] = JOIN(vtrn2q_s64, b2, b6);
+    r[3] = JOIN(vtrn1q_s64, b3, b7);
+    r[7] = JOIN(vtrn2q_s64, b3, b7);
+#undef JOIN
+}
+
+/* `a * j + b * k + c`, rounded to nearest `bits` places down, for words:
+ * the widening multiplies make the sum in 32 bits and the rounding narrow
+ * brings it back. `c` may be absent. */
+static inline int16x8_t dot_words(int16x8_t a, int16_t j, int16x8_t b,
+                                  int16_t k, const int32x4_t *c_low,
+                                  const int32x4_t *c_high, int bits) {
+    int32x4_t low = vmull_n_s16(vget_low_s16(a), j);
+    int32x4_t high = vmull_high_n_s16(a, j);
+    low = vmlal_n_s16(low, vget_low_s16(b), k);
+    high = vmlal_high_n_s16(high, b, k);
+    if (c_low) {
+        low = vaddq_s32(low, *c_low);
+        high = vaddq_s32(high, *c_high);
+    }
+    const int32x4_t shift = vdupq_n_s32(-bits);
+    return vcombine_s16(vmovn_s32(vrshlq_s32(low, shift)),
+                        vmovn_s32(vrshlq_s32(high, shift)));
+}
+
+/* One 8-point forward transform across eight rows of words.
+ *
+ * `fdct_pass` again, and the same integers out of it, for values that fit
+ * sixteen bits, which those of eight-bit samples do: a sample less its
+ * level is at most 128, the first pass gives at most eight of them scaled
+ * by four, and the second multiplies sums of no more than four of those.
+ * The lanes are half as wide, so a row is one register and not two.
+ *
+ * Every output is a sum of two or four products, once its terms are
+ * gathered:
+ *
+ *     z1 + t13 * c     with z1 = (t12 + t13) * k    is  t13 * (k + c) + t12 * k
+ *
+ * and likewise through the odd half. No product is rounded before its sum
+ * is, so nothing differs but the order of exact additions. */
+static inline void fdct_pass_words(int16x8_t *d, int drop, int evenShift) {
+    const int16x8_t s0 = vaddq_s16(d[0], d[7]);
+    const int16x8_t a7 = vsubq_s16(d[0], d[7]);
+    const int16x8_t s1 = vaddq_s16(d[1], d[6]);
+    const int16x8_t a6 = vsubq_s16(d[1], d[6]);
+    const int16x8_t s2 = vaddq_s16(d[2], d[5]);
+    const int16x8_t a5 = vsubq_s16(d[2], d[5]);
+    const int16x8_t s3 = vaddq_s16(d[3], d[4]);
+    const int16x8_t a4 = vsubq_s16(d[3], d[4]);
+
+    const int16x8_t t10 = vaddq_s16(s0, s3);
+    const int16x8_t t13 = vsubq_s16(s0, s3);
+    const int16x8_t t11 = vaddq_s16(s1, s2);
+    const int16x8_t t12 = vsubq_s16(s1, s2);
+
+    /* A rounding shift by a negative count is a rounding shift right; by a
+     * positive one it is a plain shift left. */
+    const int16x8_t even = vdupq_n_s16((int16_t)evenShift);
+    const int16x8_t r0 = vrshlq_s16(vaddq_s16(t10, t11), even);
+    const int16x8_t r4 = vrshlq_s16(vsubq_s16(t10, t11), even);
+
+    const int16x8_t r2 = dot_words(
+        t13, FIX_0_541196100 + FIX_0_765366865, t12, FIX_0_541196100, 0, 0, drop);
+    const int16x8_t r6 = dot_words(
+        t13, FIX_0_541196100, t12, FIX_0_541196100 - FIX_1_847759065, 0, 0, drop);
+
+    const int16x8_t z3 = vaddq_s16(a4, a6);
+    const int16x8_t z4 = vaddq_s16(a5, a7);
+    int32x4_t y3_low = vmull_n_s16(vget_low_s16(z3), FIX_1_175875602 - FIX_1_961570560);
+    int32x4_t y3_high = vmull_high_n_s16(z3, FIX_1_175875602 - FIX_1_961570560);
+    y3_low = vmlal_n_s16(y3_low, vget_low_s16(z4), FIX_1_175875602);
+    y3_high = vmlal_high_n_s16(y3_high, z4, FIX_1_175875602);
+    int32x4_t y4_low = vmull_n_s16(vget_low_s16(z3), FIX_1_175875602);
+    int32x4_t y4_high = vmull_high_n_s16(z3, FIX_1_175875602);
+    y4_low = vmlal_n_s16(y4_low, vget_low_s16(z4), FIX_1_175875602 - FIX_0_390180644);
+    y4_high = vmlal_high_n_s16(y4_high, z4, FIX_1_175875602 - FIX_0_390180644);
+
+    const int16x8_t r7 = dot_words(a4, FIX_0_298631336 - FIX_0_899976223, a7,
+                                   -FIX_0_899976223, &y3_low, &y3_high, drop);
+    const int16x8_t r1 = dot_words(a4, -FIX_0_899976223, a7,
+                                   FIX_1_501321110 - FIX_0_899976223, &y4_low,
+                                   &y4_high, drop);
+    const int16x8_t r5 = dot_words(a5, FIX_2_053119869 - FIX_2_562915447, a6,
+                                   -FIX_2_562915447, &y4_low, &y4_high, drop);
+    const int16x8_t r3 = dot_words(a5, -FIX_2_562915447, a6,
+                                   FIX_3_072711026 - FIX_2_562915447, &y3_low,
+                                   &y3_high, drop);
+
+    d[0] = r0; d[1] = r1; d[2] = r2; d[3] = r3;
+    d[4] = r4; d[5] = r5; d[6] = r6; d[7] = r7;
+}
+
 uint64_t jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
                                               ptrdiff_t stride,
                                               const uint16_t *JPEG_NONNULL reciprocals,
                                               int16_t *JPEG_NONNULL levels) {
     const int16x8_t level = vdupq_n_s16(128);
-    v8 d[8];
+    int16x8_t d[8];
     for (int i = 0; i < 8; i++) {
-        const int16x8_t raw = vsubq_s16(
+        d[i] = vsubq_s16(
             vreinterpretq_s16_u16(vmovl_u8(vld1_u8(samples + i * stride))),
             level);
-        d[i].lo = vmovl_s16(vget_low_s16(raw));
-        d[i].hi = vmovl_high_s16(raw);
     }
 
-    transpose8(d);
-    fdct_pass(d, CONST_BITS - PASS_BITS, PASS_BITS);
-    transpose8(d);
-    fdct_pass(d, CONST_BITS + PASS_BITS + SCALE_BITS, -(PASS_BITS + SCALE_BITS));
+    transpose8_words(d);
+    fdct_pass_words(d, CONST_BITS - PASS_BITS, PASS_BITS);
+    transpose8_words(d);
+    fdct_pass_words(d, CONST_BITS + PASS_BITS + SCALE_BITS,
+                    -(PASS_BITS + SCALE_BITS));
 
     uint8x16x4_t front, back;
     for (int i = 0; i < 8; i++) {
-        const int16x8_t value =
-            vcombine_s16(vqmovn_s32(d[i].lo), vqmovn_s32(d[i].hi));
+        const int16x8_t value = d[i];
         const uint16x8_t high = vld1q_u16(reciprocals + i * 8);
         const uint16x8_t low = vld1q_u16(reciprocals + 64 + i * 8);
         const uint16x8_t n =
