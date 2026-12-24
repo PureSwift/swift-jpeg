@@ -381,10 +381,63 @@ public func tj3Decompress8(
         // difference between this loop dominating the decode and disappearing
         // into it.
         image.values.withUnsafeBufferPointer { samples in
+            // What does not change from one pixel to the next, found once.
+            let size: Int = format.size
+            let red: Int = format.red
+            let green: Int = format.green
+            let blue: Int = format.blue
+            let alpha: Int? = format.alpha
+
             for y: Int in 0 ..< image.height {
                 let row: UnsafeMutablePointer<UInt8> =
                     dstBuf + (flip ? image.height - 1 - y : y) * stride
                 var source: Int = y * width * planes
+
+                // The two cases that are a copy and nothing else, a row at
+                // a time: gray wanted, which is the first component, and
+                // color wanted of an image stored as color, which is what a
+                // lossless file of RGB is. Decided for each pixel, with the
+                // layout looked up for each, the copy was a tenth of what
+                // decoding such a file cost.
+                if format.isGray {
+                    let from: UnsafePointer<UInt16> = samples.baseAddress! + source
+                    // Of an image stored as color the first component is
+                    // red, and gray is the luma of all three. This once
+                    // gave the red.
+                    if direct, planes >= 3 {
+                        for x: Int in 0 ..< width {
+                            let sample: UnsafePointer<UInt16> = from + x &* planes
+                            row[x] = JPEG.YCbCr(
+                                .init(
+                                    .init(truncatingIfNeeded: sample[0]),
+                                    .init(truncatingIfNeeded: sample[1]),
+                                    .init(truncatingIfNeeded: sample[2])
+                                )
+                            ).y
+                        }
+                        continue
+                    }
+                    for x: Int in 0 ..< width {
+                        row[x] = .init(truncatingIfNeeded: from[x &* planes])
+                    }
+                    continue
+                }
+                if direct, planes >= 3 {
+                    let from: UnsafePointer<UInt16> = samples.baseAddress! + source
+                    for x: Int in 0 ..< width {
+                        let pixel: UnsafeMutablePointer<UInt8> = row + x &* size
+                        let sample: UnsafePointer<UInt16> = from + x &* planes
+                        pixel[red] = .init(truncatingIfNeeded: sample[0])
+                        pixel[green] = .init(truncatingIfNeeded: sample[1])
+                        pixel[blue] = .init(truncatingIfNeeded: sample[2])
+                    }
+                    if let alpha: Int = alpha {
+                        for x: Int in 0 ..< width {
+                            row[x &* size &+ alpha] = 0xFF
+                        }
+                    }
+                    continue
+                }
 
                 for x: Int in 0 ..< width {
                     let pixel: UnsafeMutablePointer<UInt8> = row + x * format.size
