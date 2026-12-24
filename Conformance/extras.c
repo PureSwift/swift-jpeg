@@ -168,6 +168,22 @@ int main(void)
     tj3Free(prog); free(progPixels);
     tj3Set(c, TJPARAM_PROGRESSIVE, 0);
 
+    printf("Huffman tables built for the image\n");
+    tj3Set(c, TJPARAM_OPTIMIZE, 1);
+    unsigned char *opt = NULL; size_t optSize = 0;
+    rc = tj3Compress8(c, pixels, width, 0, height, TJPF_RGB, &opt, &optSize);
+    if (rc) printf("        (%s)\n", tj3GetErrorStr(c));
+    check(rc == 0, "TJPARAM_OPTIMIZE compresses");
+    check(optSize < jpegSize, "to less than the standard tables do");
+    unsigned char *optPixels = malloc((size_t)width * height * 3);
+    check(tj3Decompress8(d, opt, optSize, optPixels, 0, TJPF_RGB) == 0, "it decompresses");
+    /* The tables change how the coefficients are written and not what
+     * they are. */
+    check(memcmp(optPixels, whole, (size_t)width * height * 3) == 0,
+          "and decodes identically to the encoding with the standard ones");
+    tj3Free(opt); free(optPixels);
+    tj3Set(c, TJPARAM_OPTIMIZE, 0);
+
     printf("lossless\n");
     tj3Set(c, TJPARAM_LOSSLESS, 1);
     tj3Set(c, TJPARAM_LOSSLESSPSV, 4);
