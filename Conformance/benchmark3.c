@@ -72,6 +72,7 @@ struct shape {
     int progressive;
     int arithmetic;
     int lossless;
+    int optimize;
 };
 
 static int measure(const char *label, const struct shape *shape,
@@ -86,6 +87,7 @@ static int measure(const char *label, const struct shape *shape,
         tj3Set(compressor, TJPARAM_QUALITY, 85) != 0 ||
         tj3Set(compressor, TJPARAM_PROGRESSIVE, shape->progressive) != 0 ||
         tj3Set(compressor, TJPARAM_ARITHMETIC, shape->arithmetic) != 0 ||
+        tj3Set(compressor, TJPARAM_OPTIMIZE, shape->optimize) != 0 ||
         tj3Set(compressor, TJPARAM_LOSSLESS, shape->lossless) != 0 ||
         (shape->lossless && tj3Set(compressor, TJPARAM_LOSSLESSPSV, 1) != 0)) {
         fprintf(stderr, "%s: %s: %s\n", label, shape->name,
@@ -214,12 +216,13 @@ int main(int argc, char **argv) {
     }
 
     static const struct shape shapes[] = {
-        /* name          bits  sampling    prog  arith  lossless */
-        { "arith",       8,  TJSAMP_420, 0,    1,     0 },
-        { "arith-prog",  8,  TJSAMP_420, 1,    1,     0 },
-        { "12bit",       12, TJSAMP_420, 0,    0,     0 },
-        { "12bit-prog",  12, TJSAMP_420, 1,    0,     0 },
-        { "lossless",    8,  TJSAMP_444, 0,    0,     1 },
+        /* name          bits  sampling    prog  arith  lossless  optimize */
+        { "optimized",   8,  TJSAMP_420, 0,    0,     0,        1 },
+        { "arith",       8,  TJSAMP_420, 0,    1,     0,        0 },
+        { "arith-prog",  8,  TJSAMP_420, 1,    1,     0,        0 },
+        { "12bit",       12, TJSAMP_420, 0,    0,     0,        0 },
+        { "12bit-prog",  12, TJSAMP_420, 1,    0,     0,        0 },
+        { "lossless",    8,  TJSAMP_444, 0,    0,     1,        0 },
         { "lossless16",  16, TJSAMP_444, 0,    0,     1 },
     };
 
