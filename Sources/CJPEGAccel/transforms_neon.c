@@ -319,13 +319,15 @@ void jpeg_accel_dequantize_idct8_bytes_neon(const int16_t *JPEG_NONNULL levels,
  * what a band encoder wants of a block.
  *
  * The passes are `fdct_pass_words`, below. Each row of coefficients is
- * divided by its factors, as a multiplication by a reciprocal that comes
- * in halves
- * `h` and `l`: with `n` the magnitude plus an addend,
+ * divided by its factors in two multiplications that each keep a high
+ * half. With `n` the magnitude plus its addend, the table gives a
+ * multiplier and a scale for which
  *
- *     (n * (h << 16 | l)) >> 32  ==  (n * h + ((n * l) >> 16)) >> 16
+ *     ((n * multiplier >> 13) * scale) >> 15
  *
- * and the widening multiply gives both products four lanes at a time.
+ * is `n` divided by the factor. The doubling multiply keeps the product
+ * less fifteen bits, so `n` goes in times four, which fits because `n` is
+ * under 4096, and the scale as it is.
  *
  * The levels are then put in zigzag order, the order they are coded in,
  * and the ones that are not zero are marked in the mask handed back. Each
@@ -354,12 +356,6 @@ static const uint8_t zigzag_high[8][16] = {
     { 52,  53,  54,  55,  40,  41,  26,  27,  12,  13, 255, 255,  14,  15,  28,  29},
     { 42,  43,  56,  57,  58,  59,  44,  45,  30,  31,  46,  47,  60,  61,  62,  63},
 };
-
-static inline uint16x4_t quantize4(uint16x4_t n, uint16x4_t high,
-                                   uint16x4_t low) {
-    return vshrn_n_u32(vsraq_n_u32(vmull_u16(n, high), vmull_u16(n, low), 16),
-                       16);
-}
 
 /* Transpose eight rows of eight words. */
 static inline void transpose8_words(int16x8_t *r) {
@@ -557,18 +553,18 @@ uint64_t jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL sample
     uint8x16x4_t front, back;
     for (int i = 0; i < 8; i++) {
         const int16x8_t value = d[i];
-        const uint16x8_t high = vld1q_u16(reciprocals + i * 8);
-        const uint16x8_t low = vld1q_u16(reciprocals + 64 + i * 8);
-        const uint16x8_t n =
-            vaddq_u16(vreinterpretq_u16_s16(vabsq_s16(value)),
-                      vld1q_u16(reciprocals + 128 + i * 8));
-        const uint16x8_t magnitude = vcombine_u16(
-            quantize4(vget_low_u16(n), vget_low_u16(high), vget_low_u16(low)),
-            quantize4(vget_high_u16(n), vget_high_u16(high),
-                      vget_high_u16(low)));
+        const int16x8_t multiplier =
+            vreinterpretq_s16_u16(vld1q_u16(reciprocals + i * 8));
+        const int16x8_t scale =
+            vreinterpretq_s16_u16(vld1q_u16(reciprocals + 64 + i * 8));
+        const int16x8_t n = vaddq_s16(
+            vabsq_s16(value),
+            vreinterpretq_s16_u16(vld1q_u16(reciprocals + 128 + i * 8)));
+        const int16x8_t magnitude = vqdmulhq_s16(
+            vqdmulhq_s16(vshlq_n_s16(n, 2), multiplier), scale);
         const int16x8_t sign = vshrq_n_s16(value, 15);
-        const uint8x16_t row = vreinterpretq_u8_s16(vsubq_s16(
-            veorq_s16(vreinterpretq_s16_u16(magnitude), sign), sign));
+        const uint8x16_t row =
+            vreinterpretq_u8_s16(vsubq_s16(veorq_s16(magnitude, sign), sign));
         if (i < 4) {
             front.val[i] = row;
         } else {
