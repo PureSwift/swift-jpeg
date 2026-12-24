@@ -1265,4 +1265,133 @@ extension AccelerateTests {
         defer { JPEG.BandEncoder.isEnabled = true }
         #expect(try attempt(image, .init()) == (false, 0))
     }
+
+    /// A progressive file written from coefficients has its AC scans
+    /// gathered and written by the loops written for such scans, and must
+    /// come to the bytes the scan loop writes: its tables and its entropy
+    /// coded data, with and without restart markers.
+    ///
+    /// On the coefficients of the fixtures as they are, and again with
+    /// every one of them sixteen times the size, which is what a file of
+    /// twelve-bit samples holds and reaches the long codes. And on a block
+    /// with a coefficient no code can carry, which both must refuse in the
+    /// same words.
+    @Test("band scans are written as the scan loop writes them")
+    func bandScansMatchTheScanLoop() throws {
+        func fixture(_ name: String) throws -> [UInt8] {
+            let url: URL = try #require(
+                Bundle.module.url(forResource: "Images/\(name)", withExtension: "jpg")
+            )
+            return .init(try Data(contentsOf: url))
+        }
+        func outcome(
+            _ image: JPEG.Data.Spectral<JPEG.Common>, restartInterval: Int, bands: Bool,
+            whole: Bool
+        ) -> String {
+            JPEG.BandEncoder.isEnabled = bands
+            defer { JPEG.BandEncoder.isEnabled = true }
+            // The scans the layout would choose, which leave the low bits
+            // of every coefficient to a later scan, or scans that code each
+            // coefficient whole in two bands, which is where one too large
+            // for any code is met as it is.
+            let keys: [JPEG.Component.Key] = image.layout.keys
+            var script: [JPEG.Header.Scan]? = nil
+            if whole {
+                var scans: [JPEG.Header.Scan] = [
+                    .init(
+                        band: 0 ..< 1, bits: 0 ..< Int.max,
+                        components: keys.enumerated().map {
+                            let slot: JPEG.Table.Huffman.Key = .init($0.offset == 0 ? 0 : 1)
+                            return .init(component: $0.element, dc: slot, ac: slot)
+                        }
+                    ),
+                ]
+                for (plane, key): (Int, JPEG.Component.Key) in keys.enumerated() {
+                    let slot: JPEG.Table.Huffman.Key = .init(plane == 0 ? 0 : 1)
+                    for band: Range<Int> in [1 ..< 6, 6 ..< 64] {
+                        scans.append(
+                            .init(
+                                band: band, bits: 0 ..< Int.max,
+                                components: [.init(component: key, dc: slot, ac: slot)]
+                            )
+                        )
+                    }
+                }
+                script = scans
+            }
+            do {
+                var stream: [UInt8] = []
+                try image.compress(
+                    progressive: &stream, restartInterval: restartInterval, script: script
+                )
+                var hash: UInt64 = 0xCBF2_9CE4_8422_2325
+                for byte: UInt8 in stream {
+                    hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01B3
+                }
+                return "\(stream.count) bytes \(hash)"
+            } catch {
+                return "error \(described(error))"
+            }
+        }
+
+        var written: Int = 0
+        var refused: Int = 0
+        for name: String in ["gray", "full", "subsampled", "wide", "restarts", "progressive"] {
+            let spectral: JPEG.Data.Spectral<JPEG.Common> = try .decompress(try fixture(name))
+            var plain: JPEG.Data.Spectral<JPEG.Common> = try #require(
+                spectral.reprocessed(as: .progressive(coding: .huffman, differential: false))
+            )
+            var wide: JPEG.Data.Spectral<JPEG.Common> = plain
+            for plane: Int in wide.planes.indices {
+                for y: Int in 0 ..< wide.planes[plane].blocks.y {
+                    wide.withBlockRow(plane: plane, y) {
+                        for index: Int in $0.indices {
+                            $0[index] = .init(
+                                truncatingIfNeeded: max(-32767, min(32767, Int($0[index]) * 16))
+                            )
+                        }
+                    }
+                }
+            }
+            // The one value of sixteen bits no magnitude category holds.
+            var uncodable: JPEG.Data.Spectral<JPEG.Common> = plain
+            uncodable.withBlockRow(plane: 0, 0) {
+                $0[9] = -32768
+            }
+            // And a block of nothing but its last coefficient, for the run
+            // of zeros before it.
+            plain.withBlockRow(plane: 0, 0) {
+                for index: Int in 1 ..< 64 {
+                    $0[index] = index == 63 ? 3 : 0
+                }
+            }
+
+            for (label, image): (String, JPEG.Data.Spectral<JPEG.Common>) in [
+                ("plain", plain), ("wide", wide), ("uncodable", uncodable),
+            ] {
+                for restartInterval: Int in [0, 1, 7] {
+                    for whole: Bool in [false, true] {
+                        let expected: String = outcome(
+                            image, restartInterval: restartInterval, bands: false, whole: whole
+                        )
+                        let actual: String = outcome(
+                            image, restartInterval: restartInterval, bands: true, whole: whole
+                        )
+                        #expect(
+                            actual == expected,
+                            "\(name) \(label) restart \(restartInterval) whole \(whole)"
+                        )
+                        if expected.hasPrefix("error") {
+                            refused += 1
+                        } else {
+                            written += 1
+                        }
+                    }
+                }
+            }
+        }
+        // Both outcomes have to have been seen.
+        #expect(written > 0)
+        #expect(refused > 0)
+    }
 }
