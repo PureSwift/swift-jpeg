@@ -1192,9 +1192,10 @@ extension AccelerateTests {
         #expect(try attempt(image, .init(progressive: true)).0)
         #expect(try attempt(image, .init(progressive: true, optimizeHuffman: true)).0)
 
+        #expect(try attempt(image, .init(subsampling: .s422, progressive: true)).0)
+        #expect(try attempt(image, .init(subsampling: .gray, progressive: true)).0)
+
         let declined: [JPEG.EncodeOptions] = [
-            .init(subsampling: .s422, progressive: true),
-            .init(subsampling: .gray, progressive: true),
             .init(progressive: true, arithmetic: true),
             // A progressive file is not held to factors of eight bits, and
             // at this quality its tables have larger ones, which the
@@ -1211,7 +1212,7 @@ extension AccelerateTests {
             width: 8, height: 8, format: .gray, pixels: .init(repeating: 7, count: 64)
         )
         #expect(try attempt(gray, .init()).0)
-        #expect(try attempt(gray, .init(progressive: true)) == (false, 0))
+        #expect(try attempt(gray, .init(progressive: true)).0)
 
         JPEG.BandEncoder.isEnabled = false
         defer { JPEG.BandEncoder.isEnabled = true }
