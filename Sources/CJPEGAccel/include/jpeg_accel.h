@@ -324,4 +324,26 @@ void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
                                           const uint32_t *JPEG_NONNULL addends,
                                           int16_t *JPEG_NONNULL levels);
 
+/* The same three for NEON. */
+void jpeg_accel_rgb_rows_to_ycc_neon(const uint8_t *JPEG_NONNULL pixels,
+                                     int32_t size,
+                                     int32_t red,
+                                     int32_t green,
+                                     int32_t blue,
+                                     ptrdiff_t count,
+                                     uint8_t *JPEG_NONNULL y,
+                                     uint8_t *JPEG_NONNULL cb,
+                                     uint8_t *JPEG_NONNULL cr);
+
+void jpeg_accel_box_pairs_bytes_neon(const uint8_t *JPEG_NONNULL above,
+                                     const uint8_t *JPEG_NONNULL below,
+                                     ptrdiff_t count,
+                                     uint8_t *JPEG_NONNULL out);
+
+void jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
+                                          ptrdiff_t stride,
+                                          const uint32_t *JPEG_NONNULL multipliers,
+                                          const uint32_t *JPEG_NONNULL addends,
+                                          int16_t *JPEG_NONNULL levels);
+
 #endif
