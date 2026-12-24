@@ -363,12 +363,30 @@ extension JPEG.Data.Spectral {
         if case .arithmetic = self.layout.process.coding {
             // No Huffman tables, and no DAC segment either: this library codes
             // with the defaults, and a segment restating them would be noise.
-            try stream.format(marker: .scan, body: scan.serialized(process: self.layout.process))
-            let ecs: [UInt8] = try self.encode(
-                arithmetic: scan, conditioning: .init(), restartInterval: restartInterval
-            )
-            guard stream.write(ecs) != nil else {
-                throw .encoding(.unsupportedProcess(self.layout.process))
+            //
+            // A progressive frame is the scans a Huffman one would be, each
+            // coded this way; any other is the one scan.
+            if restartInterval > 0 {
+                try stream.format(
+                    marker: .restartInterval,
+                    body: [
+                        .init(truncatingIfNeeded: restartInterval >> 8),
+                        .init(truncatingIfNeeded: restartInterval),
+                    ]
+                )
+            }
+            for scan: JPEG.Header.Scan
+                in self.layout.process.isProgressive ? self.progression() : [scan]
+            {
+                try stream.format(
+                    marker: .scan, body: scan.serialized(process: self.layout.process)
+                )
+                let ecs: [UInt8] = try self.encode(
+                    arithmetic: scan, conditioning: .init(), restartInterval: restartInterval
+                )
+                guard stream.write(ecs) != nil else {
+                    throw .encoding(.unsupportedProcess(self.layout.process))
+                }
             }
             try stream.format(marker: .end)
             return
