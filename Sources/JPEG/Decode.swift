@@ -136,6 +136,36 @@ extension JPEG.Data.Spectral {
             }
         }
 
+        // An AC scan of a progressive file, by the loops written for such
+        // scans: see `BandDecoder.decode(ac:…)`. They say when they will not
+        // answer for a scan, and may have written to the plane by then, so
+        // it is kept as it was and put back, and the loop below reads the
+        // scan and says what is wrong with it.
+        if case .ac(refining: let refining) = kind,
+           !interleaved, !ecs.isEmpty, JPEG.Bitstream.Direct.isEnabled,
+           let table: JPEG.Table.Huffman = resolved[0].ac
+        {
+            let plane: Int = resolved[0].plane
+            let kept: JPEG.Data.SpectralPlane = self.planes[plane]
+            let pitch: Int = kept.blocks.x
+            let whole: Bool = ecs.withUnsafeBufferPointer {
+                (ecs: UnsafeBufferPointer<UInt8>) -> Bool in
+                self.planes[plane].withMutableLevels {
+                    (levels: UnsafeMutableBufferPointer<Int16>) -> Bool in
+                    JPEG.BandDecoder.decode(
+                        ac: ecs, refining: refining, band: scan.band,
+                        approximation: scan.approximation, table: table,
+                        units: units, pitch: pitch,
+                        restartInterval: restartInterval, levels: levels
+                    )
+                }
+            }
+            if whole {
+                return
+            }
+            self.planes[plane] = kept
+        }
+
         var decoded: Int = 0
         for interval: [UInt8] in try JPEG.Bitstream.intervals(
             of: ecs,
