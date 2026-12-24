@@ -122,6 +122,79 @@ extension JPEG.Data.Spectral {
                 ? Swift.min(total, decoded + restartInterval)
                 : total
 
+            // A scan of AC coefficients is of one component, and a file has
+            // as many as ten of them: what the loop below finds for every
+            // block is found here once for the interval, and the blocks
+            // are the loop. The bins, the plane's levels and the order of
+            // a block are pointers for its length; a block is reached by
+            // its index; and the decisions are the two functions the loop
+            // below comes to by way of `decode(arithmetic:…)`, in the
+            // order it comes to them.
+            if case .ac(refining: let refining) = kind, !interleaved {
+                let plane: Int = planes[0]
+                let held: (x: Int, y: Int) = self.planes[plane].blocks
+                let band: Range<Int> = scan.band
+                let approximation: Int = scan.approximation
+                let kx: Int = conditions[0].ac.kx
+                var ac: [JPEG.Arithmetic.Context] = statistics.take(ac: scan.components[0].ac)
+                var fixed: JPEG.Arithmetic.Context = statistics.fixed
+                let from: Int = decoded
+                decoded = try self.planes[plane].withMutableLevels {
+                    (levels: UnsafeMutableBufferPointer<Int16>) throws(JPEG.Failure) in
+                try ac.withUnsafeMutableBufferPointer {
+                    (ac: inout UnsafeMutableBufferPointer<JPEG.Arithmetic.Context>)
+                    throws(JPEG.Failure) in
+                try JPEG.zigzag.withUnsafeBufferPointer {
+                    (zigzag: UnsafeBufferPointer<Int>) throws(JPEG.Failure) in
+                try withUnsafeTemporaryAllocation(of: Int16.self, capacity: 64) {
+                    (scratch: UnsafeMutableBufferPointer<Int16>) throws(JPEG.Failure) in
+                    let levels: UnsafeMutablePointer<Int16> = levels.baseAddress!
+                    let ac: UnsafeMutablePointer<JPEG.Arithmetic.Context> = ac.baseAddress!
+                    let zigzag: UnsafePointer<Int> = zigzag.baseAddress!
+                    var x: Int = from % units.x
+                    var y: Int = from / units.x
+                    var index: Int = from
+                    while index < end {
+                        // A block the scan codes and the plane does not
+                        // hold is decoded for its bits into zeros, and
+                        // dropped: see `withCoefficients(plane:block:_:)`.
+                        let coefficients: UnsafeMutablePointer<Int16>
+                        if x < held.x, y < held.y {
+                            coefficients = levels + (y &* held.x &+ x) &* 64
+                        } else {
+                            scratch.initialize(repeating: 0)
+                            coefficients = scratch.baseAddress!
+                        }
+                        if refining {
+                            try Self.decode(
+                                arithmeticRefining: coefficients, band: band,
+                                approximation: approximation, ac: ac,
+                                zigzag: zigzag, coder: &coder, fixed: &fixed
+                            )
+                        } else {
+                            try Self.decode(
+                                arithmeticBand: coefficients,
+                                from: Swift.max(band.lowerBound, 1),
+                                through: band.upperBound - 1,
+                                shift: approximation, kx: kx, ac: ac,
+                                zigzag: zigzag, coder: &coder, fixed: &fixed
+                            )
+                        }
+                        index &+= 1
+                        x &+= 1
+                        if x == units.x {
+                            x = 0
+                            y &+= 1
+                        }
+                    }
+                    return index
+                }
+                }
+                }
+                }
+                continue
+            }
+
             while decoded < end {
                 let unit: (x: Int, y: Int) = (x: decoded % units.x, y: decoded / units.x)
 
