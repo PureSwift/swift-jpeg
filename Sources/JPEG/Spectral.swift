@@ -177,11 +177,12 @@ extension JPEG.Data.SpectralPlane {
 
     /// Runs `body` on every coefficient of the plane, in place: block after
     /// block, row after row of them.
-    mutating func withMutableLevels<T>(
-        _ body: (UnsafeMutableBufferPointer<Int16>) -> T
-    ) -> T {
-        self.buffer.withUnsafeMutableBufferPointer {
-            body($0)
+    mutating func withMutableLevels<T, E>(
+        _ body: (UnsafeMutableBufferPointer<Int16>) throws(E) -> T
+    ) throws(E) -> T {
+        try self.buffer.withUnsafeMutableBufferPointer {
+            (buffer: inout UnsafeMutableBufferPointer<Int16>) throws(E) in
+            try body(buffer)
         }
     }
 
