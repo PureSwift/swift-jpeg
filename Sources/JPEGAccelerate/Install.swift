@@ -62,6 +62,13 @@ extension JPEG {
                 JPEG.Kernel.forwardTransform = jpeg_accel_fdct8_neon
                 JPEG.Kernel.colorTransform = jpeg_accel_ycc_to_rgb_neon
                 JPEG.Kernel.forwardColorTransform = jpeg_accel_rgb_to_ycc_neon
+                JPEG.Kernel.upsamplePairs = jpeg_accel_upsample_pairs_neon
+                JPEG.Kernel.dequantizeInverseTransform = jpeg_accel_dequantize_idct8_neon
+                JPEG.Kernel.forwardTransformQuantize = jpeg_accel_fdct8_quantize_neon
+                JPEG.Kernel.nonzeroMask = jpeg_accel_nonzero_mask_neon
+                JPEG.Kernel.planarColorTransform = jpeg_accel_ycc_planar_to_rgb_neon
+                JPEG.Kernel.planarForwardColorTransform = jpeg_accel_rgb_to_ycc_planar_neon
+                JPEG.Kernel.boxPairs = jpeg_accel_box_pairs_neon
                 JPEG.Kernel.inverseTransformBytes = jpeg_accel_dequantize_idct8_bytes_neon
                 JPEG.Kernel.upsamplePairsBytes = jpeg_accel_upsample_pairs_bytes_neon
                 JPEG.Kernel.colorTransformBytes = jpeg_accel_ycc_rows_to_rgb_neon
