@@ -275,12 +275,25 @@ and the job fails when one falls more than noise below it.
 `Conformance/benchmark.sh` reproduces the comparison wherever libjpeg-turbo is
 installed.
 
-That is the common case and not every case. It covers eight-bit baseline images,
-gray or three-component, at the usual samplings, which go through a pair of
-band-at-a-time paths described below. Progressive, arithmetic-coded, lossless
-and wider-sample images go through the general tiers, which are several times
-slower than libjpeg-turbo and are what the rest of this section mostly
-describes.
+Progressive files, from the same program in one run of the same job:
+
+| | 4:2:0 decode | 4:2:0 encode | 4:4:4 decode | 4:4:4 encode |
+| --- | --- | --- | --- | --- |
+| x86_64, AVX2 | 1.27 | 1.76 | 1.35 | 1.84 |
+| aarch64, NEON | 1.12 | 1.78 | 1.13 | 1.86 |
+
+The times behind the first of those rows were 6.3 ms against 8.0 to decode and
+9.1 ms against 16.0 to encode at 4:2:0. Before progressive files had paths of
+their own the same comparison, on a desktop machine, gave 0.39 and 0.25.
+
+That is the common case and not every case. It covers eight-bit images, baseline
+or progressive, gray or three-component at 4:4:4 or 4:2:0, which go through the
+band-at-a-time paths described below when they are decoded, and when they are
+encoded from colour pixels. Arithmetic-coded, lossless and wider-sample images, and
+the other samplings, go through the general tiers, which are what the rest of
+this section mostly describes. How those compare with libjpeg-turbo is not
+measured: the comparison uses the 2.x API, which is all the library CI installs
+has, and it cannot ask for them.
 
 It started somewhere else. The first measurement of this library through the C
 ABI was 310× slower than libjpeg-turbo, and the first round of work brought
@@ -345,9 +358,9 @@ image on the same AVX2 machine now measures:
 `swift run -c release jpeg-benchmark --pixels` reproduces it. These were taken
 before the band paths below existed, on a slower machine than the runners
 behind the table at the top, and are not comparable with it. The progressive
-encode figure is as slow as it looks: its
-refinement scans walk every coefficient of every block twice, and little has
-been done for them yet.
+row is from when a progressive file went through the tiers, whose refinement
+scans walk every coefficient of every block twice. It no longer does, and the
+figures for it now are the ratios above.
 
 What moved these is less the kernels than what sits between them. An image used
 to pass through an interleaved tier in both directions, six bytes a pixel
@@ -373,6 +386,20 @@ visits only those. The entropy coders themselves are Swift, and scalar. The
 tiers remain the definition: the band paths are held to their pixels and
 their bytes exactly, on every fixture, and anything outside the common case
 still goes through them.
+
+A progressive file cannot be taken a row at a time, since every scan adds to
+every block, so for one the same two types keep the levels of the whole image
+and nothing else. The decoder reads all the scans into them before it writes a
+row, and then transforms and writes rows as it does for a baseline file. Each
+block has a mask of its nonzero levels, kept as they arrive, and a refinement
+scan — which owes a bit to every level already there and counts its runs over
+the ones that are not — asks the mask where those are and does not walk the
+block to find out. The encoder transforms the image through the baseline band,
+and codes each scan in one walk where the tiers take two: what the scan will
+write is kept as a list while its symbols are counted, its tables are built
+from the counts, and the list is written out in their codes. A file the decoder
+cannot follow to its end it leaves, whole, to the tiers, so that a damaged
+progressive file fails or decodes as it always did.
 
 The kernels are bit-exact against the portable ones. The transforms are checked
 over 8192 blocks in each direction, and the two colour kernels exhaustively —
