@@ -231,18 +231,44 @@ extension JPEG.Data.Spectral {
             return (Int(value.magnitude) &>> shift, value < 0)
         }
 
-        let start: Int = Swift.max(first, 1)
-        var last: Int = end
-        while last >= start, level(last).magnitude == 0 {
-            last -= 1
+        // Which positions of the zigzag hold something this scan codes, a
+        // bit each. The last of them and the length of each run of zeros
+        // were found by reading the block a coefficient at a time, back
+        // from the end and then forward again: some hundred reads of a
+        // block with a dozen coefficients in it. With the kernel that
+        // marks what is not zero, only those are visited.
+        var present: UInt64 = 0
+        if let marks: JPEG.Kernel.NonzeroMask = JPEG.Kernel.nonzeroMask {
+            var stored: UInt64 = marks(natural)
+            JPEG.unzigzag.withUnsafeBufferPointer { (unzigzag: UnsafeBufferPointer<UInt8>) in
+                while stored != 0 {
+                    let place: Int = stored.trailingZeroBitCount
+                    stored &= stored &- 1
+                    if Int(natural[place].magnitude) &>> shift != 0 {
+                        present |= 1 &<< UInt64(unzigzag[place])
+                    }
+                }
+            }
+        } else {
+            for z: Int in 0 ..< 64 where level(z).magnitude != 0 {
+                present |= 1 &<< UInt64(truncatingIfNeeded: z)
+            }
         }
+
+        let start: Int = Swift.max(first, 1)
+        // The positions of the band, `start` through `end`, and the last of
+        // them that holds anything: one below `start` where none does.
+        let band: UInt64 = (~0 &>> UInt64(truncatingIfNeeded: 63 &- end))
+            & (~0 &<< UInt64(truncatingIfNeeded: start))
+        let last: Int = 63 &- (present & band | 1 &<< UInt64(truncatingIfNeeded: start &- 1))
+            .leadingZeroBitCount
 
         var k: Int = start
         while k <= last {
             var index: Int = 3 * (k - 1)
             coding.encode(&ac[index], 0, into: &coder)
 
-            while level(k).magnitude == 0 {
+            while present & (1 &<< UInt64(truncatingIfNeeded: k)) == 0 {
                 coding.encode(&ac[index + 1], 0, into: &coder)
                 index += 3
                 k += 1
