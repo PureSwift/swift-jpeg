@@ -301,8 +301,9 @@ void jpeg_accel_ycc_rows_to_rgb_neon(const uint8_t *JPEG_NONNULL y,
 /* Eight-bit forms for an image encoded a band at a time: pixels to a run
  * each of Y, Cb and Cr; two rows averaged in two by two boxes, `2 * count`
  * samples of each read and `count` written; and the fused forward transform
- * and quantizer from eight rows of bytes, `stride` apart. Each reads and
- * writes exactly what it is given. */
+ * and quantizer from eight rows of bytes, `stride` apart, whose reciprocal
+ * table is 64 high halves of the multipliers, their 64 low halves, and the
+ * 64 addends. Each reads and writes exactly what it is given. */
 void jpeg_accel_rgb_rows_to_ycc_avx2(const uint8_t *JPEG_NONNULL pixels,
                                      int32_t size,
                                      int32_t red,
@@ -320,8 +321,7 @@ void jpeg_accel_box_pairs_bytes_avx2(const uint8_t *JPEG_NONNULL above,
 
 void jpeg_accel_fdct8_quantize_bytes_avx2(const uint8_t *JPEG_NONNULL samples,
                                           ptrdiff_t stride,
-                                          const uint32_t *JPEG_NONNULL multipliers,
-                                          const uint32_t *JPEG_NONNULL addends,
+                                          const uint16_t *JPEG_NONNULL reciprocals,
                                           int16_t *JPEG_NONNULL levels);
 
 /* The same three for NEON. */
@@ -342,8 +342,7 @@ void jpeg_accel_box_pairs_bytes_neon(const uint8_t *JPEG_NONNULL above,
 
 void jpeg_accel_fdct8_quantize_bytes_neon(const uint8_t *JPEG_NONNULL samples,
                                           ptrdiff_t stride,
-                                          const uint32_t *JPEG_NONNULL multipliers,
-                                          const uint32_t *JPEG_NONNULL addends,
+                                          const uint16_t *JPEG_NONNULL reciprocals,
                                           int16_t *JPEG_NONNULL levels);
 
 #endif
