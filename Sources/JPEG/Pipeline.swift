@@ -61,14 +61,46 @@ extension JPEG.BandDecoder {
     /// then read the same bytes and report whatever is wrong in their own
     /// words, so there is one account of a malformed file and not two.
     init?(_ bytes: [UInt8]) {
-        guard Self.isEnabled, let plan: Self = try? Self.plan(bytes) else {
+        guard Self.isEnabled,
+        let plan: Self = bytes.withUnsafeBufferPointer({ try? Self.plan(bytes, whole: $0) })
+        else {
             return nil
         }
         self = plan
     }
 
-    private static func plan(_ bytes: [UInt8]) throws(JPEG.Failure) -> Self? {
-        var stream: JPEG.Bytestream.Cursor = .init(bytes)
+    /// Plans the decoding of a file that is somebody else's memory, without
+    /// copying it.
+    ///
+    /// The headers are read from an array, as everything that parses a
+    /// header here expects, but the array holds only them: the file as far
+    /// as ``JPEG/headerLength(of:)`` reckons its first scan's header to
+    /// run. The entropy coded data, which is nearly all of a file, is read
+    /// where it lies.
+    ///
+    /// A file whose headers that walk cannot follow is declined, as is one
+    /// this would decline for any other reason. A caller with only a
+    /// pointer then makes an array of the whole file and starts again, so
+    /// that nothing is decided here that the array would decide otherwise.
+    init?(_ bytes: UnsafeBufferPointer<UInt8>) {
+        guard Self.isEnabled,
+        let length: Int = JPEG.headerLength(of: bytes),
+        let plan: Self = try? Self.plan(.init(bytes[..<length]), whole: bytes)
+        else {
+            return nil
+        }
+        self = plan
+    }
+
+    /// -   Parameters:
+    ///     -   head: The file at least as far as the header of its first
+    ///         scan.
+    ///     -   whole: The file.
+    private static func plan(
+        _ head: [UInt8],
+        whole: UnsafeBufferPointer<UInt8>
+    ) throws(JPEG.Failure) -> Self? {
+        var stream: JPEG.Bytestream.Cursor = .init(head)
         try stream.start()
 
         var huffman: JPEG.Tables = .init()
@@ -111,7 +143,7 @@ extension JPEG.BandDecoder {
                     return nil
                 }
                 return try Self.plan(
-                    bytes, frame: frame, scan: data, start: stream.offset,
+                    whole, frame: frame, scan: data, start: stream.offset,
                     huffman: huffman, quanta: quanta,
                     restartInterval: restartInterval, metadata: metadata
                 )
@@ -123,7 +155,7 @@ extension JPEG.BandDecoder {
     }
 
     private static func plan(
-        _ bytes: [UInt8],
+        _ bytes: UnsafeBufferPointer<UInt8>,
         frame: JPEG.Header.Frame,
         scan data: [UInt8],
         start: Int,
@@ -205,7 +237,7 @@ extension JPEG.BandDecoder {
         // end it: at the first 0xFF that neither a zero nor a restart
         // marker follows.
         guard
-        let end: Int = bytes.withUnsafeBufferPointer({ Self.terminator(of: $0, from: start) }),
+        let end: Int = Self.terminator(of: bytes, from: start),
             bytes[end + 1] == 0xD9
         else {
             return nil
@@ -361,6 +393,18 @@ extension JPEG.BandDecoder {
         into output: UnsafeMutablePointer<UInt8>,
         stride: Int
     ) throws(JPEG.Failure) {
+        try bytes.withUnsafeBufferPointer { (bytes) throws(JPEG.Failure) in
+            try self.decode(bytes, as: format, into: output, stride: stride)
+        }
+    }
+
+    /// Decodes the file this was initialized with, read where it lies.
+    func decode(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        as format: JPEG.PixelFormat,
+        into output: UnsafeMutablePointer<UInt8>,
+        stride: Int
+    ) throws(JPEG.Failure) {
         typealias Spectral = JPEG.Data.Spectral<JPEG.Common>
 
         let width: Int = self.width
@@ -398,7 +442,6 @@ extension JPEG.BandDecoder {
         let restartInterval: Int = self.restartInterval
         let units: Int = mcus.x * mcus.y
 
-        try bytes.withUnsafeBufferPointer { (bytes) throws(JPEG.Failure) in
         try self.tables.withUnsafeBufferPointer { (tables) throws(JPEG.Failure) in
         try self.factors.withUnsafeBufferPointer { (factors) throws(JPEG.Failure) in
         try JPEG.zigzag.withUnsafeBufferPointer { (zigzag) throws(JPEG.Failure) in
@@ -649,7 +692,50 @@ extension JPEG.BandDecoder {
         }
         }
         }
+    }
+}
+
+extension JPEG {
+    /// How much of a file its headers are: the count of bytes through the
+    /// header of its first scan, where the entropy coded data begins.
+    ///
+    /// For a caller that holds a file as memory and wants its headers as
+    /// an array without copying the scans that follow them, which are
+    /// nearly all of it.
+    ///
+    /// The walk is the plain one: a start of image, then segments that
+    /// each begin with `0xFF`, a marker, and a length that counts itself.
+    /// Anything else — fill bytes, a marker that takes no length, a length
+    /// that runs off the end — is `nil`, and so is a file with no scan.
+    /// That is not a judgement on the file, which whatever parses it may
+    /// well accept; it says only that this could not vouch for where the
+    /// headers end.
+    public static func headerLength(of bytes: UnsafeBufferPointer<UInt8>) -> Int? {
+        let count: Int = bytes.count
+        guard count >= 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else {
+            return nil
         }
+        var i: Int = 2
+        while i + 4 <= count {
+            guard bytes[i] == 0xFF else {
+                return nil
+            }
+            let marker: UInt8 = bytes[i + 1]
+            // Markers that stand alone, and the bytes that are not markers.
+            guard marker != 0x00, marker != 0x01, marker != 0xFF, !(0xD0 ... 0xD9 ~= marker)
+            else {
+                return nil
+            }
+            let length: Int = .init(bytes[i + 2]) << 8 | .init(bytes[i + 3])
+            guard length >= 2, i + 2 + length <= count else {
+                return nil
+            }
+            i += 2 + length
+            if marker == 0xDA {
+                return i
+            }
+        }
+        return nil
     }
 }
 
