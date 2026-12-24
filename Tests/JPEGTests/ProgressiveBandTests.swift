@@ -395,4 +395,179 @@ extension AccelerateTests {
         }
         #expect(actual == expected)
     }
+
+    // MARK: encoding
+
+    private static func encoded(
+        _ image: JPEG.Image,
+        _ options: JPEG.EncodeOptions,
+        bands: Bool
+    ) throws -> [UInt8] {
+        JPEG.BandEncoder.isEnabled = bands
+        defer { JPEG.BandEncoder.isEnabled = true }
+        return try JPEG.encode(image, options: options)
+    }
+
+    /// Whether the band encoder takes the image, and writes `expected`.
+    private static func taken(
+        _ image: JPEG.Image,
+        _ options: JPEG.EncodeOptions,
+        writing expected: [UInt8]
+    ) throws -> Bool {
+        var direct: [UInt8] = []
+        let wrote: Bool = try image.pixels.withUnsafeBufferPointer {
+            try JPEG.BandEncoder.encode(
+                pixels: $0.baseAddress!, width: image.width, height: image.height,
+                stride: image.stride, format: image.format, metadata: [],
+                options: options, stream: &direct
+            )
+        }
+        return wrote && direct == expected
+    }
+
+    /// The picture in any pixel layout, at any stride.
+    private static func image(
+        width: Int,
+        height: Int,
+        format: JPEG.PixelFormat,
+        padding: Int = 0,
+        seed: UInt64 = 0
+    ) -> JPEG.Image {
+        let rgb: [UInt8] = Self.picture(
+            width: width, height: height, seed: seed + .init(width * 1000 + height)
+        )
+        let stride: Int = width * format.size + padding
+        var pixels: [UInt8] = .init(repeating: 0x3C, count: stride * height)
+        for y: Int in 0 ..< height {
+            for x: Int in 0 ..< width {
+                let at: Int = y * stride + x * format.size
+                pixels[at + format.red] = rgb[3 * (y * width + x)]
+                pixels[at + format.green] = rgb[3 * (y * width + x) + 1]
+                pixels[at + format.blue] = rgb[3 * (y * width + x) + 2]
+            }
+        }
+        return .init(width: width, height: height, format: format, stride: stride, pixels: pixels)
+    }
+
+    /// The band encoder writes a progressive file from one walk of each
+    /// scan, where the tiers walk each twice, and from masks where they
+    /// read every level. The file must be the tiers' to the byte: the same
+    /// symbols in the same order, so the same counts, the same tables and
+    /// the same bits.
+    @Test(
+        "bands encode progressive files to the tiers' bytes",
+        arguments: [false, true], [JPEG.Subsampling.s444, .s420]
+    )
+    func bandsEncodeProgressive(_ accelerated: Bool, _ subsampling: JPEG.Subsampling) throws {
+        if accelerated {
+            JPEG.Accelerate.install()
+        }
+        defer { JPEG.Kernel.reset() }
+
+        let sizes: [(Int, Int)] = [
+            (1, 1), (1, 17), (17, 1), (3, 3), (7, 9), (8, 8), (9, 7), (16, 16), (17, 17),
+            (16, 33), (33, 16), (31, 32), (40, 24), (47, 49), (64, 64), (65, 66), (129, 70),
+            (240, 200),
+        ]
+        var taken: Int = 0
+        var cases: Int = 0
+        var mismatches: [String] = []
+
+        for (index, (width, height)): (Int, (Int, Int)) in sizes.enumerated() {
+            for (quality, restartInterval): (Int, Int)
+                in [(85, 0), (40, 3), (95, 1), (100, 8), (70, 50)]
+            {
+                let format: JPEG.PixelFormat = [
+                    .rgb, .bgra, .argb, .bgr, .init(size: 4, red: 2, green: 1, blue: 0),
+                ][(index + quality) % 5]
+                let image: JPEG.Image = Self.image(
+                    width: width, height: height, format: format,
+                    padding: (index + restartInterval) % 3 == 0 ? 7 : 0
+                )
+                var options: JPEG.EncodeOptions = .init(
+                    quality: quality, subsampling: subsampling, progressive: true,
+                    restartInterval: restartInterval
+                )
+                if index % 4 == 0 {
+                    options.metadata = [.comment(data: [UInt8]("bands".utf8))]
+                }
+
+                let expected: [UInt8] = try Self.encoded(image, options, bands: false)
+                let actual: [UInt8] = try Self.encoded(image, options, bands: true)
+                cases += 1
+                if actual != expected {
+                    mismatches.append("\(width)x\(height) q\(quality) r\(restartInterval)")
+                }
+                if try Self.taken(image, options, writing: expected) {
+                    taken += 1
+                }
+            }
+        }
+        #expect(mismatches.isEmpty, "\(mismatches.prefix(8))")
+        #expect(taken == cases)
+    }
+
+    /// Noise, which is what fills a band: levels in every position, of
+    /// every size, with long runs of zeros among them once the low bits
+    /// are held back — the codes for sixteen zeros, in a first pass and in
+    /// a refinement, and corrections by the dozen in a block.
+    @Test("bands encode noise to the tiers' bytes", arguments: [35, 75, 100])
+    func bandsEncodeProgressiveNoise(_ quality: Int) throws {
+        JPEG.Accelerate.install()
+        defer { JPEG.Kernel.reset() }
+
+        let (width, height): (Int, Int) = (120, 88)
+        var state: UInt64 = 0x51A7E ^ UInt64(quality) | 1
+        var pixels: [UInt8] = []
+        for index: Int in 0 ..< 3 * width * height {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            // Sparse in places, so that some blocks have a few levels far
+            // apart.
+            let sparse: Bool = (index / (3 * width * 16)) & 1 == 0
+            let value: UInt8 = .init(truncatingIfNeeded: state >> 29)
+            pixels.append(sparse && state >> 60 != 0 ? 128 : value)
+        }
+        let image: JPEG.Image = .init(width: width, height: height, format: .rgb, pixels: pixels)
+        for subsampling: JPEG.Subsampling in [.s444, .s420] {
+            for restartInterval: Int in [0, 7] {
+                let options: JPEG.EncodeOptions = .init(
+                    quality: quality, subsampling: subsampling, progressive: true,
+                    restartInterval: restartInterval
+                )
+                let expected: [UInt8] = try Self.encoded(image, options, bands: false)
+                #expect(try Self.encoded(image, options, bands: true) == expected)
+                #expect(try Self.taken(image, options, writing: expected))
+            }
+        }
+    }
+
+    /// More finished blocks in a row than one code can count.
+    ///
+    /// A run of blocks with nothing in a band is written as one code, and
+    /// the longest run a code carries is 32767. A flat image of more
+    /// blocks than that is one run from end to end in every AC scan, and
+    /// has to be cut exactly where the tiers cut it.
+    @Test("bands cut a run of finished blocks where the tiers do")
+    func bandsEncodeLongRuns() throws {
+        JPEG.Accelerate.install()
+        defer { JPEG.Kernel.reset() }
+
+        let (width, height): (Int, Int) = (1480, 1480)
+        var pixels: [UInt8] = .init(repeating: 90, count: 3 * width * height)
+        // One block that is not flat, in the last row of blocks — 34215
+        // blocks in — so that a run is broken by something after it has
+        // been cut once.
+        for y: Int in 1472 ..< 1480 {
+            for x: Int in 1400 ..< 1408 {
+                pixels[3 * (y * width + x)] = .init(truncatingIfNeeded: x * 37 + y * 11)
+            }
+        }
+        let image: JPEG.Image = .init(width: width, height: height, format: .rgb, pixels: pixels)
+        let options: JPEG.EncodeOptions = .init(subsampling: .s444, progressive: true)
+        let expected: [UInt8] = try Self.encoded(image, options, bands: false)
+        #expect(try Self.encoded(image, options, bands: true) == expected)
+        #expect(try Self.taken(image, options, writing: expected))
+    }
 }
