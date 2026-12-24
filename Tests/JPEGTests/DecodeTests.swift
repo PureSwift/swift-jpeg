@@ -268,7 +268,7 @@ struct DecodeTests {
                 }
                 return "image \(hash)"
             } catch {
-                return "error \(error)"
+                return "error \(described(error))"
             }
         }
 
