@@ -926,10 +926,8 @@ extension JPEG.BandEncoder {
         // Every standard table has a reciprocal the kernel can hold. One
         // that did not would go to the tiers.
         guard
-        let lumaReciprocal: (multipliers: [UInt32], addends: [UInt32]) =
-            lumaQuanta.reciprocal(precision: 8)?.narrowed,
-        let chromaReciprocal: (multipliers: [UInt32], addends: [UInt32]) =
-            chromaQuanta.reciprocal(precision: 8)?.narrowed
+        let lumaReciprocal: [UInt16] = lumaQuanta.reciprocal(precision: 8)?.halved,
+        let chromaReciprocal: [UInt16] = chromaQuanta.reciprocal(precision: 8)?.halved
         else {
             return false
         }
@@ -995,10 +993,8 @@ extension JPEG.BandEncoder {
         try chromaShortcuts.withUnsafeBufferPointer { (chromaS) throws(JPEG.Failure) in
         try JPEG.zigzag.withUnsafeBufferPointer { (zigzag) throws(JPEG.Failure) in
         try JPEG.unzigzag.withUnsafeBufferPointer { (unzigzag) throws(JPEG.Failure) in
-        try lumaReciprocal.multipliers.withUnsafeBufferPointer { (lumaM) throws(JPEG.Failure) in
-        try lumaReciprocal.addends.withUnsafeBufferPointer { (lumaA) throws(JPEG.Failure) in
-        try chromaReciprocal.multipliers.withUnsafeBufferPointer { (chromaM) throws(JPEG.Failure) in
-        try chromaReciprocal.addends.withUnsafeBufferPointer { (chromaA) throws(JPEG.Failure) in
+        try lumaReciprocal.withUnsafeBufferPointer { (lumaR) throws(JPEG.Failure) in
+        try chromaReciprocal.withUnsafeBufferPointer { (chromaR) throws(JPEG.Failure) in
         try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: total) {
             (storage) throws(JPEG.Failure) in
         try withUnsafeTemporaryAllocation(of: Int16.self, capacity: 64) {
@@ -1019,10 +1015,8 @@ extension JPEG.BandEncoder {
             let chromaS: UnsafePointer<UInt32> = chromaS.baseAddress!
             let zigzag: UnsafePointer<Int> = zigzag.baseAddress!
             let unzigzag: UnsafePointer<UInt8> = unzigzag.baseAddress!
-            let lumaM: UnsafePointer<UInt32> = lumaM.baseAddress!
-            let lumaA: UnsafePointer<UInt32> = lumaA.baseAddress!
-            let chromaM: UnsafePointer<UInt32> = chromaM.baseAddress!
-            let chromaA: UnsafePointer<UInt32> = chromaA.baseAddress!
+            let lumaR: UnsafePointer<UInt16> = lumaR.baseAddress!
+            let chromaR: UnsafePointer<UInt16> = chromaR.baseAddress!
 
             var sink: JPEG.BitstreamWriter.Sink = .init(
                 accumulator: 0, count: 0, cursor: output
@@ -1105,7 +1099,7 @@ extension JPEG.BandEncoder {
                         for h: Int in 0 ..< luma {
                             forward(
                                 lumaBand + (v * 8 * lumaPitch + (column * luma + h) * 8),
-                                lumaPitch, lumaM, lumaA, levels
+                                lumaPitch, lumaR, levels
                             )
                             try Self.encode(
                                 levels, dc: lumaDC, ac: lumaAC, shortcuts: lumaS,
@@ -1114,13 +1108,13 @@ extension JPEG.BandEncoder {
                             )
                         }
                     }
-                    forward(cbBand + column * 8, chromaPitch, chromaM, chromaA, levels)
+                    forward(cbBand + column * 8, chromaPitch, chromaR, levels)
                     try Self.encode(
                         levels, dc: chromaDC, ac: chromaAC, shortcuts: chromaS,
                         zigzag: zigzag, unzigzag: unzigzag, to: &sink,
                         predictor: &predictors.1, nonzero: nonzero
                     )
-                    forward(crBand + column * 8, chromaPitch, chromaM, chromaA, levels)
+                    forward(crBand + column * 8, chromaPitch, chromaR, levels)
                     try Self.encode(
                         levels, dc: chromaDC, ac: chromaAC, shortcuts: chromaS,
                         zigzag: zigzag, unzigzag: unzigzag, to: &sink,
@@ -1140,8 +1134,6 @@ extension JPEG.BandEncoder {
             }
             sink.finish()
             used = sink.cursor - output
-        }
-        }
         }
         }
         }
