@@ -512,8 +512,14 @@ extension JPEG {
         if case .lossless = try Self.inspect(bytes).process {
             return .samples(try JPEG.Data.Lossless<JPEG.Common>.decompress(bytes).rectangular())
         }
-        let planar: JPEG.Data.Planar<JPEG.Common> =
-            try JPEG.Data.Spectral<JPEG.Common>.decompress(bytes).decomposed(scale: scale)
+        let spectral: JPEG.Data.Spectral<JPEG.Common> = try .decompress(bytes)
+        // What `BandDecoder` could not read of the file it may still write:
+        // the tiers have read the coefficients, and it has the faster way
+        // from those to pixels.
+        if scale == 8, let direct: JPEG.BandDecoder = .init(spectral) {
+            return .bands(direct)
+        }
+        let planar: JPEG.Data.Planar<JPEG.Common> = spectral.decomposed(scale: scale)
         // Read once for the image, like every other kernel.
         if  case .ycc = planar.layout.format, planar.planes.count == 3,
             let kernel: JPEG.Kernel.PlanarColorTransform = JPEG.Kernel.planarColorTransform
@@ -535,9 +541,12 @@ extension JPEG {
     enum Decoded {
         case planes(JPEG.Data.Planar<JPEG.Common>, JPEG.Kernel.PlanarColorTransform)
         case samples(JPEG.Data.Rectangular<JPEG.Common>)
+        /// Coefficients the tiers read, to be written out a band at a time.
+        case bands(JPEG.BandDecoder)
 
         var width: Int {
             switch self {
+            case .bands(let direct):        return direct.width
             case .planes(let planar, _):    return planar.layout.width
             case .samples(let samples):     return samples.width
             }
@@ -545,6 +554,7 @@ extension JPEG {
 
         var height: Int {
             switch self {
+            case .bands(let direct):        return direct.height
             case .planes(let planar, _):    return planar.layout.height
             case .samples(let samples):     return samples.height
             }
@@ -552,6 +562,7 @@ extension JPEG {
 
         var metadata: [JPEG.Metadata] {
             switch self {
+            case .bands(let direct):        return direct.metadata
             case .planes(let planar, _):    return planar.metadata
             case .samples(let samples):     return samples.metadata
             }
@@ -563,6 +574,8 @@ extension JPEG {
             stride: Int
         ) {
             switch self {
+            case .bands(let direct):
+                direct.write(as: format, into: output, stride: stride)
             case .planes(let planar, let kernel):
                 planar.write(as: format, into: output, stride: stride, kernel: kernel)
             case .samples(let samples):
