@@ -18,6 +18,11 @@ extension Instance {
     ///
     /// Shared by the 12- and 8-bit paths, which differ only in the width of the
     /// caller's buffer and the process that width implies.
+    ///
+    /// Inlined into each of its callers, which is what makes it code for
+    /// that caller's sample type. Left to itself it was compiled once for
+    /// any type, and moved every sample by asking the type how.
+    @inline(__always)
     fileprivate func compress<Sample>(
         _ srcBuf: UnsafePointer<Sample>?,
         width: Int32,
@@ -199,6 +204,11 @@ extension Instance {
     }
 
     /// Decompresses into samples of the given width.
+    ///
+    /// Inlined into each of its callers, which is what makes it code for
+    /// that caller's sample type. Left to itself it was compiled once for
+    /// any type, and moved every sample by asking the type how.
+    @inline(__always)
     fileprivate func decompress<Sample>(
         _ jpegBuf: UnsafePointer<UInt8>?,
         _ jpegSize: Int,
