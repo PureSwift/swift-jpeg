@@ -45,15 +45,22 @@ extension JPEG.Bitstream {
         /// amplitude can take. Call it when fewer are.
         @inline(__always)
         mutating func refill() {
-            if self.next + 8 <= self.end {
+            // Both tests are marked as the way things nearly always go. What
+            // follows them is a call, and without the mark the compiler
+            // weighs a loop's rare call as it does the loop: on aarch64 it
+            // then kept the bits, which every symbol waits on, in memory
+            // through the loop so as to have them there for the call.
+            if _fastPath(self.next + 8 <= self.end) {
                 let raw: UInt64 = UnsafeRawPointer(self.next).loadUnaligned(as: UInt64.self)
                 // No 0xFF among the eight: the test `Bitstream.init` uses.
-                if (~raw &- 0x0101_0101_0101_0101) & raw & 0x8080_8080_8080_8080 == 0 {
+                if _fastPath(
+                    (~raw &- 0x0101_0101_0101_0101) & raw & 0x8080_8080_8080_8080 == 0
+                ) {
                     // All eight go in below the valid bits. Only the whole
                     // bytes that fit are counted; the part of a byte that
                     // hangs below them is the same bits the next refill
                     // will write over it.
-                    self.bits |= UInt64(bigEndian: raw) &>> UInt64(self.count)
+                    self.bits |= UInt64(bigEndian: raw) &>> UInt64(truncatingIfNeeded: self.count)
                     let taken: Int = (64 &- self.count) &>> 3
                     self.next += taken
                     self.count &+= taken &<< 3
@@ -107,7 +114,7 @@ extension JPEG.Bitstream {
         /// Drops `count` bits, which must be valid and fewer than 64.
         @inline(__always)
         mutating func skip(_ count: Int) {
-            self.bits = self.bits &<< UInt64(count)
+            self.bits = self.bits &<< UInt64(truncatingIfNeeded: count)
             self.count &-= count
         }
     }
@@ -178,7 +185,7 @@ extension JPEG.Data.Spectral {
     @inline(__always)
     static func symbol(_ table: UnsafePointer<Int32>, _ bits: UInt64) -> Int {
         let entry: Int = .init(table[.init(truncatingIfNeeded: bits &>> 56)])
-        if entry & 0xFF != 0 {
+        if _fastPath(entry & 0xFF != 0) {
             return entry
         }
         return Self.longSymbol(table, bits)
@@ -220,7 +227,8 @@ extension JPEG.Data.Spectral {
     @inline(__always)
     static func amplitude(_ bits: UInt64, at offset: Int, category: Int) -> Int {
         let raw: Int = .init(
-            truncatingIfNeeded: (bits &<< UInt64(offset)) &>> UInt64(64 &- category)
+            truncatingIfNeeded: (bits &<< UInt64(truncatingIfNeeded: offset))
+                &>> UInt64(truncatingIfNeeded: 64 &- category)
         )
         let negative: Int = (raw &>> (category &- 1)) &- 1
         return raw &+ (negative & (1 &- (1 &<< category)))
@@ -283,17 +291,30 @@ extension JPEG.Data.Spectral {
     ///     codes, which is zero when it codes nothing but its DC term. An
     ///     amplitude is never zero, so every position counted holds a
     ///     nonzero coefficient.
-    @inline(__always)
+    @inline(never)
     @discardableResult
     static func decode(
         block coefficients: UnsafeMutablePointer<Int16>,
         dc: UnsafePointer<Int32>,
         ac: UnsafePointer<Int32>,
         zigzag: UnsafePointer<Int>,
-        from reader: inout JPEG.Bitstream.Direct,
+        from source: inout JPEG.Bitstream.Direct,
         predictor: inout Int32,
-        short: UnsafePointer<Int32>? = nil
+        short: UnsafePointer<Int32>
     ) throws(JPEG.Failure) -> Int {
+        // The reader as this function's own, put back where it returns.
+        // Where it throws it is not, and need not be: nothing is decoded
+        // with a reader after that.
+        //
+        // And this function as one of its own, not a part of each loop
+        // that calls it. The reader's bits are what every symbol waits on,
+        // and they must be in a register from one symbol to the next. In a
+        // function this size they are. Inlined into a loop over the blocks
+        // of an MCU, three times over and beside the transforms, they were
+        // one of more values than there are registers, and which of those
+        // was kept in memory was the compiler's to choose: on aarch64 it
+        // chose the bits.
+        var reader: JPEG.Bitstream.Direct = source
         if reader.count < 32 {
             reader.refill()
         }
@@ -323,19 +344,17 @@ extension JPEG.Data.Spectral {
             if reader.count < 32 {
                 reader.refill()
             }
-            if let short: UnsafePointer<Int32> = short {
-                let entry: Int = .init(short[.init(truncatingIfNeeded: reader.bits &>> 54)])
-                if entry != 0 {
-                    z += (entry &>> 8) & 0x0F
-                    guard z < 64 else {
-                        throw .decoding(.invalidEntropyCodedSymbol)
-                    }
-                    coefficients[zigzag[z]] = .init(truncatingIfNeeded: entry &>> 16)
-                    reader.skip(entry & 0xFF)
-                    last = z
-                    z += 1
-                    continue
+            let entry: Int = .init(short[.init(truncatingIfNeeded: reader.bits &>> 54)])
+            if entry != 0 {
+                z &+= (entry &>> 8) & 0x0F
+                guard z < 64 else {
+                    throw .decoding(.invalidEntropyCodedSymbol)
                 }
+                coefficients[zigzag[z]] = .init(truncatingIfNeeded: entry &>> 16)
+                reader.skip(entry & 0xFF)
+                last = z
+                z &+= 1
+                continue
             }
             let code: Int = Self.symbol(ac, reader.bits)
             guard code >= 0 else {
@@ -363,8 +382,9 @@ extension JPEG.Data.Spectral {
             )
             reader.skip(length &+ size)
             last = z
-            z += 1
+            z &+= 1
         }
+        source = reader
         return last
     }
 
