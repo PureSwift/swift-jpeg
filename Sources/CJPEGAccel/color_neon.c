@@ -398,23 +398,26 @@ static inline void forward_bytes8(uint8x8_t r8, uint8x8_t g8, uint8x8_t b8,
      * goes below zero: the two subtractions take at most 255 * 32768 from
      * a start of 257 * 32768. So the products are taken away as they
      * come, and one plain narrowing shift is the rounding. The top of the
-     * range is 256, which the saturating narrow brings to 255. */
+     * range is 256, which the saturating narrow brings to 255.
+     *
+     * The channel whose weight is a half is shifted, not multiplied. The
+     * cores this runs on multiply in one place and shift in two. */
     const uint32x4_t start = vdupq_n_u32((128u << 16) + 32768u);
 
-    uint32x4_t cbLow = vmlsl_n_u16(start, vget_low_u16(r), 11059);
+    uint32x4_t cbLow = vaddq_u32(start, vshll_n_u16(vget_low_u16(b), 15));
+    cbLow = vmlsl_n_u16(cbLow, vget_low_u16(r), 11059);
     cbLow = vmlsl_n_u16(cbLow, vget_low_u16(g), 21709);
-    cbLow = vmlal_n_u16(cbLow, vget_low_u16(b), 32768);
-    uint32x4_t cbHigh = vmlsl_high_n_u16(start, r, 11059);
+    uint32x4_t cbHigh = vaddq_u32(start, vshll_high_n_u16(b, 15));
+    cbHigh = vmlsl_high_n_u16(cbHigh, r, 11059);
     cbHigh = vmlsl_high_n_u16(cbHigh, g, 21709);
-    cbHigh = vmlal_high_n_u16(cbHigh, b, 32768);
     vst1_u8(cb, vqmovn_u16(vshrn_high_n_u32(vshrn_n_u32(cbLow, 16), cbHigh, 16)));
 
-    uint32x4_t crLow = vmlsl_n_u16(start, vget_low_u16(g), 27439);
+    uint32x4_t crLow = vaddq_u32(start, vshll_n_u16(vget_low_u16(r), 15));
+    crLow = vmlsl_n_u16(crLow, vget_low_u16(g), 27439);
     crLow = vmlsl_n_u16(crLow, vget_low_u16(b), 5329);
-    crLow = vmlal_n_u16(crLow, vget_low_u16(r), 32768);
-    uint32x4_t crHigh = vmlsl_high_n_u16(start, g, 27439);
+    uint32x4_t crHigh = vaddq_u32(start, vshll_high_n_u16(r, 15));
+    crHigh = vmlsl_high_n_u16(crHigh, g, 27439);
     crHigh = vmlsl_high_n_u16(crHigh, b, 5329);
-    crHigh = vmlal_high_n_u16(crHigh, r, 32768);
     vst1_u8(cr, vqmovn_u16(vshrn_high_n_u32(vshrn_n_u32(crLow, 16), crHigh, 16)));
 }
 
