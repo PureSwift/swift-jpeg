@@ -274,6 +274,135 @@ void jpeg_accel_ycc_to_rgb_neon(const uint16_t *interleaved, ptrdiff_t count,
                       shift > 0 ? shift : 0, rgb);
 }
 
+/* The three kernels below are the ones above with each component in a run
+ * of its own, which is how the tiers hold an image that is not being
+ * interleaved on the way: the contracts of the AVX2 kernels of the same
+ * names. The arithmetic is the interleaved kernels', lane for lane; only
+ * the loads and stores differ. */
+void jpeg_accel_ycc_planar_to_rgb_neon(const uint16_t *y, const uint16_t *cb,
+                                       const uint16_t *cr, ptrdiff_t count,
+                                       int32_t shift, uint8_t *rgb) {
+    ptrdiff_t done = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const int16x8_t by = vdupq_n_s16((int16_t)-shift);
+    const uint16x8_t byte = vdupq_n_u16(0x00FF);
+    for (; done + 8 <= count; done += 8) {
+        const uint16x8_t y8 = vandq_u16(vshlq_u16(vld1q_u16(y + done), by), byte);
+        const uint16x8_t cb8 =
+            vandq_u16(vshlq_u16(vld1q_u16(cb + done), by), byte);
+        const uint16x8_t cr8 =
+            vandq_u16(vshlq_u16(vld1q_u16(cr + done), by), byte);
+
+        int32x4_t rlo, glo, blo, rhi, ghi, bhi;
+        convert4(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(y8))),
+                 vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(cb8))),
+                 vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(cr8))),
+                 &rlo, &glo, &blo);
+        convert4(vreinterpretq_s32_u32(vmovl_high_u16(y8)),
+                 vreinterpretq_s32_u32(vmovl_high_u16(cb8)),
+                 vreinterpretq_s32_u32(vmovl_high_u16(cr8)),
+                 &rhi, &ghi, &bhi);
+
+        uint8x8x3_t out;
+        out.val[0] = pack(rlo, rhi);
+        out.val[1] = pack(glo, ghi);
+        out.val[2] = pack(blo, bhi);
+        vst3_u8(rgb + 3 * done, out);
+    }
+#endif
+    const int32_t left = shift < 0 ? -shift : 0;
+    const int32_t right = shift > 0 ? shift : 0;
+    for (ptrdiff_t i = done; i < count; ++i) {
+        const uint16_t pixel[3] = {y[i], cb[i], cr[i]};
+        ycc_to_rgb_scalar(pixel, 1, left, right, rgb + 3 * i);
+    }
+}
+
+void jpeg_accel_rgb_to_ycc_planar_neon(const uint8_t *pixels, int32_t size,
+                                       int32_t red, int32_t green, int32_t blue,
+                                       ptrdiff_t count, uint16_t *y,
+                                       uint16_t *cb, uint16_t *cr) {
+    ptrdiff_t done = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (size == 3 || size == 4) {
+        const int32x4_t half = vdupq_n_s32(HALF);
+        const int32x4_t bias = vdupq_n_s32(128);
+        for (; done + 8 <= count; done += 8) {
+            const uint8_t *p = pixels + done * size;
+            uint8x8_t channels[4];
+            if (size == 3) {
+                const uint8x8x3_t in = vld3_u8(p);
+                channels[0] = in.val[0];
+                channels[1] = in.val[1];
+                channels[2] = in.val[2];
+                channels[3] = in.val[0];
+            } else {
+                const uint8x8x4_t in = vld4_u8(p);
+                channels[0] = in.val[0];
+                channels[1] = in.val[1];
+                channels[2] = in.val[2];
+                channels[3] = in.val[3];
+            }
+
+            const uint16x8_t r16 = vmovl_u8(channels[red]);
+            const uint16x8_t g16 = vmovl_u8(channels[green]);
+            const uint16x8_t b16 = vmovl_u8(channels[blue]);
+
+            int32x4_t ylo, cblo, crlo, yhi, cbhi, crhi;
+            forward4(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(r16))),
+                     vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(g16))),
+                     vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(b16))),
+                     &ylo, &cblo, &crlo);
+            forward4(vreinterpretq_s32_u32(vmovl_high_u16(r16)),
+                     vreinterpretq_s32_u32(vmovl_high_u16(g16)),
+                     vreinterpretq_s32_u32(vmovl_high_u16(b16)),
+                     &yhi, &cbhi, &crhi);
+
+            vst1q_u16(y + done, vcombine_u16(clamp4(vshrq_n_s32(ylo, 16)),
+                                             clamp4(vshrq_n_s32(yhi, 16))));
+            vst1q_u16(cb + done, vcombine_u16(
+                clamp4(vaddq_s32(vshrq_n_s32(vaddq_s32(cblo, half), 16), bias)),
+                clamp4(vaddq_s32(vshrq_n_s32(vaddq_s32(cbhi, half), 16), bias))));
+            vst1q_u16(cr + done, vcombine_u16(
+                clamp4(vaddq_s32(vshrq_n_s32(vaddq_s32(crlo, half), 16), bias)),
+                clamp4(vaddq_s32(vshrq_n_s32(vaddq_s32(crhi, half), 16), bias))));
+        }
+    }
+#endif
+    for (ptrdiff_t i = done; i < count; ++i) {
+        uint16_t pixel[3];
+        rgb_to_ycc_scalar(pixels + (ptrdiff_t)size * i, size, red, green, blue,
+                          1, pixel);
+        y[i] = pixel[0];
+        cb[i] = pixel[1];
+        cr[i] = pixel[2];
+    }
+}
+
+/* Eight boxes an iteration. Adding neighbours into lanes twice as wide is
+ * the horizontal half of a box and has room for any sample; the rounding
+ * narrowing shift is the `+ 2` and the `>> 2` and the cast. */
+void jpeg_accel_box_pairs_neon(const uint16_t *above, const uint16_t *below,
+                               ptrdiff_t count, uint16_t *out) {
+    ptrdiff_t done = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    for (; done + 8 <= count; done += 8) {
+        const uint32x4_t low = vaddq_u32(vpaddlq_u16(vld1q_u16(above + 2 * done)),
+                                         vpaddlq_u16(vld1q_u16(below + 2 * done)));
+        const uint32x4_t high =
+            vaddq_u32(vpaddlq_u16(vld1q_u16(above + 2 * done + 8)),
+                      vpaddlq_u16(vld1q_u16(below + 2 * done + 8)));
+        vst1q_u16(out + done,
+                  vcombine_u16(vrshrn_n_u32(low, 2), vrshrn_n_u32(high, 2)));
+    }
+#endif
+    for (ptrdiff_t i = done; i < count; ++i) {
+        const int32_t total = (int32_t)above[2 * i] + above[2 * i + 1] +
+                              below[2 * i] + below[2 * i + 1];
+        out[i] = (uint16_t)((total + 2) >> 2);
+    }
+}
+
 
 /* Eight-bit Y, Cb and Cr, each in its own run, to packed RGB: eight pixels
  * an iteration in 16-bit lanes.
