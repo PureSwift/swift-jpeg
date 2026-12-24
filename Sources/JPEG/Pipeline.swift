@@ -652,3 +652,356 @@ extension JPEG.BandDecoder {
         }
     }
 }
+
+extension JPEG {
+    /// An encoder for the common case, which never holds the image in any
+    /// form but the caller's pixels and the file.
+    ///
+    /// The mirror of ``BandDecoder``. The tiers convert every pixel to
+    /// sixteen-bit samples, subsample every plane, transform every block
+    /// into an image of coefficients, and only then code them. This takes a
+    /// row of MCUs of the caller's pixels into a band of bytes, transforms
+    /// each block of the band onto the stack, and codes it at once into the
+    /// output.
+    ///
+    /// It takes eight-bit colour pixels to a baseline file at 4:4:4 or
+    /// 4:2:0 with the standard Huffman tables, and declines everything else
+    /// — and anything that goes wrong while coding — by returning `false`,
+    /// having written nothing, which leaves the tiers to encode the image
+    /// or to report why they cannot.
+    ///
+    /// The tiers remain the definition. Every byte this writes is the byte
+    /// they would have written.
+    enum BandEncoder {
+        /// Whether ``encode(pixels:width:height:stride:format:metadata:options:stream:)``
+        /// ever takes an image.
+        ///
+        /// True, always, outside the tests. They turn it off to encode
+        /// through the tiers, which is how the two are compared.
+        nonisolated(unsafe) static var isEnabled: Bool = true
+    }
+}
+
+extension JPEG.BandEncoder {
+    /// Reduces a pair of full-width chroma rows, or the one row an image of
+    /// odd height ends on, to a row at half width.
+    ///
+    /// The boxes `Rectangular.subsampled` takes: two by two where the image
+    /// has all four samples, the samples there are where it does not — two
+    /// at the right edge of an odd width or the bottom of an odd height,
+    /// one in the corner of both — each mean rounded half up, and the last
+    /// of them repeated out to the width of the plane.
+    static func reduce(
+        above: UnsafePointer<UInt8>,
+        below: UnsafePointer<UInt8>?,
+        width: Int,
+        into out: UnsafeMutablePointer<UInt8>,
+        pitch: Int,
+        kernel: JPEG.Kernel.BoxPairsBytes
+    ) {
+        let pairs: Int = width >> 1
+        if let below: UnsafePointer<UInt8> = below {
+            if pairs > 0 {
+                kernel(above, below, pairs, out)
+            }
+            if width & 1 == 1 {
+                out[pairs] = .init(
+                    truncatingIfNeeded: (Int32(above[width - 1]) + Int32(below[width - 1]) + 1) >> 1
+                )
+            }
+        } else {
+            for k: Int in 0 ..< pairs {
+                out[k] = .init(
+                    truncatingIfNeeded: (Int32(above[2 * k]) + Int32(above[2 * k + 1]) + 1) >> 1
+                )
+            }
+            if width & 1 == 1 {
+                out[pairs] = above[width - 1]
+            }
+        }
+        let extent: Int = (width + 1) >> 1
+        (out + extent).update(repeating: out[extent - 1], count: pitch - extent)
+    }
+
+    /// Encodes pixels to a baseline file, if this is an image it takes.
+    ///
+    /// -   Returns: Whether the file was written. If not, nothing was.
+    ///
+    /// -   Throws: Only what the tiers would throw for the same image
+    ///     before coding anything, such as dimensions a frame header cannot
+    ///     hold, or a destination that refuses the bytes.
+    static func encode<Destination>(
+        pixels: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        stride: Int,
+        format: JPEG.PixelFormat,
+        metadata: [JPEG.Metadata],
+        options: JPEG.EncodeOptions,
+        stream: inout Destination
+    ) throws(JPEG.Failure) -> Bool where Destination: JPEG.Bytestream.Destination {
+        typealias Spectral = JPEG.Data.Spectral<JPEG.Common>
+
+        guard Self.isEnabled, !format.isGray,
+            !options.progressive, !options.arithmetic, !options.optimizeHuffman
+        else {
+            return false
+        }
+        let luma: Int
+        switch options.subsampling {
+        case .s444: luma = 1
+        case .s420: luma = 2
+        default:    return false
+        }
+
+        let unit: JPEG.Component.Sampling = .init(x: 1, y: 1)
+        let layout: JPEG.Layout<JPEG.Common> = try .init(
+            format: .ycc(1, 2, 3, precision: 8),
+            process: .baseline,
+            width: width,
+            height: height,
+            sampling: [options.subsampling.luma, unit, unit],
+            selectors: [0, 1, 1]
+        )
+
+        // The tables `Planar.compress` chooses.
+        var quanta: [JPEG.Table.Quantization.Key: JPEG.Table.Quantization] = [:]
+        let lumaQuanta: JPEG.Table.Quantization =
+            .standard(.luminance, quality: options.quality, target: 0, baseline: true)
+        let chromaQuanta: JPEG.Table.Quantization =
+            .standard(.chrominance, quality: options.quality, target: 1, baseline: true)
+        quanta[0] = lumaQuanta
+        quanta[1] = chromaQuanta
+
+        let lumaDC: JPEG.Table.Huffman = try .standard(.luminance, class: .dc, target: 0)
+        let lumaAC: JPEG.Table.Huffman = try .standard(.luminance, class: .ac, target: 0)
+        let chromaDC: JPEG.Table.Huffman = try .standard(.chrominance, class: .dc, target: 1)
+        let chromaAC: JPEG.Table.Huffman = try .standard(.chrominance, class: .ac, target: 1)
+        var tables: JPEG.Tables = .init()
+        tables.push(lumaDC)
+        tables.push(lumaAC)
+        tables.push(chromaDC)
+        tables.push(chromaAC)
+
+        // Every standard table has a reciprocal the kernel can hold. One
+        // that did not would go to the tiers.
+        guard
+        let lumaReciprocal: (multipliers: [UInt32], addends: [UInt32]) =
+            lumaQuanta.reciprocal(precision: 8)?.narrowed,
+        let chromaReciprocal: (multipliers: [UInt32], addends: [UInt32]) =
+            chromaQuanta.reciprocal(precision: 8)?.narrowed
+        else {
+            return false
+        }
+
+        let restartInterval: Int = options.restartInterval
+        var head: [UInt8] = []
+        try head.format(
+            opening: try layout.frame(), quanta: quanta, metadata: metadata + options.metadata
+        )
+        try head.format(
+            scan: layout.scan(), process: .baseline, tables: tables,
+            restartInterval: restartInterval
+        )
+
+        let mcus: (x: Int, y: Int) = layout.mcus
+        let lumaPitch: Int = mcus.x * 8 * luma
+        let lumaRows: Int = 8 * luma
+        let chromaPitch: Int = mcus.x * 8
+        let lumaBytes: Int = lumaPitch * lumaRows
+        let chromaBytes: Int = chromaPitch * 8
+        // With the chroma halved: the two full-width rows a chroma row is
+        // made from.
+        let pairBytes: Int = luma == 2 ? 2 * lumaPitch : 0
+        let total: Int = lumaBytes + 2 * chromaBytes + 2 * pairBytes
+
+        // The most a row of MCUs can come to, and room for the padding and
+        // the marker that may follow it.
+        let blocks: Int = luma * luma + 2
+        let reserve: Int = mcus.x * blocks * JPEG.BitstreamWriter.Sink.capacity
+            + mcus.x * 16 + 64
+        var capacity: Int = reserve + (width * height) / 4
+        var output: UnsafeMutablePointer<UInt8> = .allocate(capacity: capacity)
+        defer {
+            output.deallocate()
+        }
+
+        let convert: JPEG.Kernel.ForwardColorTransformBytes =
+            JPEG.Kernel.forwardColorTransformBytes
+        let boxes: JPEG.Kernel.BoxPairsBytes = JPEG.Kernel.boxPairsBytes
+        let forward: JPEG.Kernel.ForwardTransformQuantizeBytes =
+            JPEG.Kernel.forwardTransformQuantizeBytes
+        let nonzero: JPEG.Kernel.NonzeroMask? = JPEG.Kernel.nonzeroMask
+
+        let size: Int32 = .init(format.size)
+        let red: Int32 = .init(format.red)
+        let green: Int32 = .init(format.green)
+        let blue: Int32 = .init(format.blue)
+
+        var used: Int = 0
+        do throws(JPEG.Failure) {
+        try lumaDC.encoder().withUnsafeEntries { (lumaDC) throws(JPEG.Failure) in
+        try lumaAC.encoder().withUnsafeEntries { (lumaAC) throws(JPEG.Failure) in
+        try chromaDC.encoder().withUnsafeEntries { (chromaDC) throws(JPEG.Failure) in
+        try chromaAC.encoder().withUnsafeEntries { (chromaAC) throws(JPEG.Failure) in
+        try lumaReciprocal.multipliers.withUnsafeBufferPointer { (lumaM) throws(JPEG.Failure) in
+        try lumaReciprocal.addends.withUnsafeBufferPointer { (lumaA) throws(JPEG.Failure) in
+        try chromaReciprocal.multipliers.withUnsafeBufferPointer { (chromaM) throws(JPEG.Failure) in
+        try chromaReciprocal.addends.withUnsafeBufferPointer { (chromaA) throws(JPEG.Failure) in
+        try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: total) {
+            (storage) throws(JPEG.Failure) in
+        try withUnsafeTemporaryAllocation(of: Int16.self, capacity: 64) {
+            (block) throws(JPEG.Failure) in
+
+            let lumaBand: UnsafeMutablePointer<UInt8> = storage.baseAddress!
+            let cbBand: UnsafeMutablePointer<UInt8> = lumaBand + lumaBytes
+            let crBand: UnsafeMutablePointer<UInt8> = cbBand + chromaBytes
+            let cbPair: UnsafeMutablePointer<UInt8> = crBand + chromaBytes
+            let crPair: UnsafeMutablePointer<UInt8> = cbPair + pairBytes
+
+            let levels: UnsafeBufferPointer<Int16> = .init(block)
+            let lumaM: UnsafePointer<UInt32> = lumaM.baseAddress!
+            let lumaA: UnsafePointer<UInt32> = lumaA.baseAddress!
+            let chromaM: UnsafePointer<UInt32> = chromaM.baseAddress!
+            let chromaA: UnsafePointer<UInt32> = chromaA.baseAddress!
+
+            var sink: JPEG.BitstreamWriter.Sink = .init(
+                accumulator: 0, count: 0, cursor: output
+            )
+            var predictors: (Int32, Int32, Int32) = (0, 0, 0)
+            var index: Int = 0
+            var phase: Int = 0
+            let units: Int = mcus.x * mcus.y
+
+            for row: Int in 0 ..< mcus.y {
+                // Room for this row, whatever it holds.
+                let held: Int = sink.cursor - output
+                if held + reserve > capacity {
+                    capacity = Swift.max(2 * capacity, held + reserve)
+                    let grown: UnsafeMutablePointer<UInt8> = .allocate(capacity: capacity)
+                    grown.update(from: output, count: held)
+                    output.deallocate()
+                    output = grown
+                    sink.cursor = grown + held
+                }
+
+                // The band: this row of MCUs as samples. Rows below the
+                // image repeat its last, and columns past it its last
+                // column, which is how the tiers fill out a plane.
+                let top: Int = row * lumaRows
+                for j: Int in 0 ..< lumaRows {
+                    let y: Int = top + j
+                    let lumaRow: UnsafeMutablePointer<UInt8> = lumaBand + j * lumaPitch
+                    guard y < height else {
+                        lumaRow.update(from: lumaRow - lumaPitch, count: lumaPitch)
+                        if luma == 1 {
+                            let cb: UnsafeMutablePointer<UInt8> = cbBand + j * chromaPitch
+                            let cr: UnsafeMutablePointer<UInt8> = crBand + j * chromaPitch
+                            cb.update(from: cb - chromaPitch, count: chromaPitch)
+                            cr.update(from: cr - chromaPitch, count: chromaPitch)
+                        } else if j & 1 == 0 {
+                            let cb: UnsafeMutablePointer<UInt8> = cbBand + (j >> 1) * chromaPitch
+                            let cr: UnsafeMutablePointer<UInt8> = crBand + (j >> 1) * chromaPitch
+                            cb.update(from: cb - chromaPitch, count: chromaPitch)
+                            cr.update(from: cr - chromaPitch, count: chromaPitch)
+                        }
+                        continue
+                    }
+
+                    let source: UnsafePointer<UInt8> = pixels + y * stride
+                    if luma == 1 {
+                        let cb: UnsafeMutablePointer<UInt8> = cbBand + j * chromaPitch
+                        let cr: UnsafeMutablePointer<UInt8> = crBand + j * chromaPitch
+                        convert(source, size, red, green, blue, width, lumaRow, cb, cr)
+                        (cb + width).update(repeating: cb[width - 1], count: chromaPitch - width)
+                        (cr + width).update(repeating: cr[width - 1], count: chromaPitch - width)
+                    } else {
+                        let cb: UnsafeMutablePointer<UInt8> = cbPair + (j & 1) * lumaPitch
+                        let cr: UnsafeMutablePointer<UInt8> = crPair + (j & 1) * lumaPitch
+                        convert(source, size, red, green, blue, width, lumaRow, cb, cr)
+                        // A chroma row is made when its second row arrives,
+                        // or from its first alone when the image ends there.
+                        let last: Bool = y == height - 1
+                        if j & 1 == 1 || last {
+                            let single: Bool = j & 1 == 0
+                            Self.reduce(
+                                above: cbPair, below: single ? nil : cbPair + lumaPitch,
+                                width: width, into: cbBand + (j >> 1) * chromaPitch,
+                                pitch: chromaPitch, kernel: boxes
+                            )
+                            Self.reduce(
+                                above: crPair, below: single ? nil : crPair + lumaPitch,
+                                width: width, into: crBand + (j >> 1) * chromaPitch,
+                                pitch: chromaPitch, kernel: boxes
+                            )
+                        }
+                    }
+                    (lumaRow + width).update(
+                        repeating: lumaRow[width - 1], count: lumaPitch - width
+                    )
+                }
+
+                for column: Int in 0 ..< mcus.x {
+                    for v: Int in 0 ..< luma {
+                        for h: Int in 0 ..< luma {
+                            forward(
+                                lumaBand + (v * 8 * lumaPitch + (column * luma + h) * 8),
+                                lumaPitch, lumaM, lumaA, block.baseAddress!
+                            )
+                            try Spectral.encode(
+                                levels, dc: lumaDC, ac: lumaAC, to: &sink,
+                                predictor: &predictors.0, nonzero: nonzero
+                            )
+                        }
+                    }
+                    forward(cbBand + column * 8, chromaPitch, chromaM, chromaA, block.baseAddress!)
+                    try Spectral.encode(
+                        levels, dc: chromaDC, ac: chromaAC, to: &sink,
+                        predictor: &predictors.1, nonzero: nonzero
+                    )
+                    forward(crBand + column * 8, chromaPitch, chromaM, chromaA, block.baseAddress!)
+                    try Spectral.encode(
+                        levels, dc: chromaDC, ac: chromaAC, to: &sink,
+                        predictor: &predictors.2, nonzero: nonzero
+                    )
+
+                    index += 1
+                    if restartInterval > 0, index % restartInterval == 0, index < units {
+                        sink.finish()
+                        sink.cursor[0] = 0xFF
+                        sink.cursor[1] = 0xD0 + .init(truncatingIfNeeded: phase)
+                        sink.cursor += 2
+                        phase = (phase + 1) & 7
+                        predictors = (0, 0, 0)
+                    }
+                }
+            }
+            sink.finish()
+            used = sink.cursor - output
+        }
+        }
+        }
+        }
+        }
+        }
+        }
+        }
+        }
+        }
+        } catch {
+            // A symbol the standard tables cannot code. Eight-bit samples
+            // do not produce one, but if they did the tiers know what to
+            // do about it, and nothing has been written.
+            return false
+        }
+
+        guard
+        stream.write(head) != nil,
+        stream.write(.init(UnsafeBufferPointer(start: output, count: used))) != nil
+        else {
+            throw .encoding(.unsupportedProcess(.baseline))
+        }
+        try stream.format(marker: .end)
+        return true
+    }
+}
