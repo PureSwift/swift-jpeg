@@ -99,29 +99,136 @@ extension Array: JPEG.Bytestream.Destination where Element == UInt8 {
     }
 }
 
-extension JPEG.Data.Spectral {
-    /// The frame header describing this image.
+extension JPEG.Bytestream.Destination {
+    /// Writes everything that opens a file, through its frame header: the
+    /// SOI, the JFIF segment and the other metadata, the quantization
+    /// tables, and the frame.
+    ///
+    /// Shared by every encoder so that there is one account of how a file
+    /// begins.
+    ///
+    /// -   Parameters:
+    ///     -   frame: The frame header.
+    ///     -   quanta: The quantization tables, written in order of their
+    ///         keys.
+    ///     -   metadata: The segments to carry, the image's own first.
+    mutating func format(
+        opening frame: JPEG.Header.Frame,
+        quanta: [JPEG.Table.Quantization.Key: JPEG.Table.Quantization],
+        metadata: [JPEG.Metadata]
+    ) throws(JPEG.Failure) {
+        try self.format(marker: .start)
+
+        // The image's own metadata first — what a decode put there — then the
+        // caller's extras. A JFIF among them replaces the minimal default and
+        // is written first regardless of where it sits in the collection,
+        // because JFIF requires its segment to open the stream. The default
+        // exists because nothing in the codec needs a JFIF, but enough
+        // consumers assume a JPEG opens with one that omitting it causes
+        // trouble disproportionate to the sixteen bytes it costs.
+        let segments: [JPEG.Metadata] = metadata
+        let first: Int? = segments.firstIndex {
+            if case .jfif = $0 { return true } else { return false }
+        }
+        let jfif: JPEG.JFIF
+        if let index: Int = first, case .jfif(let carried) = segments[index] {
+            jfif = carried
+        } else {
+            jfif = .init()
+        }
+        try self.format(marker: .application(0), body: jfif.serialized())
+
+        for (index, segment): (Int, JPEG.Metadata) in segments.enumerated()
+            where index != first
+        {
+            let (marker, body): (JPEG.Marker, [UInt8]) = segment.segment
+            try self.format(marker: marker, body: body)
+        }
+
+        // Quantization tables must precede the frame header that references
+        // them, and Huffman tables the scan that does.
+        for key: JPEG.Table.Quantization.Key in quanta.keys.sorted() {
+            guard let table: JPEG.Table.Quantization = quanta[key] else {
+                continue
+            }
+            try self.format(marker: .quantization, body: table.serialized())
+        }
+
+        try self.format(marker: .frame(frame.process), body: frame.serialized())
+    }
+
+    /// Writes what precedes the entropy coded data of a sequential Huffman
+    /// scan: its tables, the restart interval if there is one, and the scan
+    /// header.
+    mutating func format(
+        scan: JPEG.Header.Scan,
+        process: JPEG.Process,
+        tables: JPEG.Tables,
+        restartInterval: Int
+    ) throws(JPEG.Failure) {
+        for table: JPEG.Table.Huffman in tables.dc.values.sorted(by: { $0.target < $1.target })
+            + tables.ac.values.sorted(by: { $0.target < $1.target })
+        {
+            try self.format(marker: .huffman, body: table.serialized())
+        }
+
+        if restartInterval > 0 {
+            try self.format(
+                marker: .restartInterval,
+                body: [
+                    .init(truncatingIfNeeded: restartInterval >> 8),
+                    .init(truncatingIfNeeded: restartInterval),
+                ]
+            )
+        }
+
+        try self.format(marker: .scan, body: scan.serialized(process: process))
+    }
+}
+
+extension JPEG.Layout {
+    /// The frame header that describes this layout.
     func frame() throws(JPEG.Failure) -> JPEG.Header.Frame {
-        guard 1 ... 65535 ~= self.layout.width, 1 ... 65535 ~= self.layout.height else {
+        guard 1 ... 65535 ~= self.width, 1 ... 65535 ~= self.height else {
             throw .encoding(.imageTooLarge(
-                width: self.layout.width,
-                height: self.layout.height
+                width: self.width,
+                height: self.height
             ))
         }
 
         var components: [JPEG.Component.Key: JPEG.Component] = [:]
-        for (plane, key): (Int, JPEG.Component.Key) in self.layout.keys.enumerated() {
-            components[key] = self.layout.planes[plane]
+        for (plane, key): (Int, JPEG.Component.Key) in self.keys.enumerated() {
+            components[key] = self.planes[plane]
         }
 
         return .init(
-            process: self.layout.process,
-            precision: self.layout.format.precision,
-            width: self.layout.width,
-            height: self.layout.height,
+            process: self.process,
+            precision: self.format.precision,
+            width: self.width,
+            height: self.height,
             components: components,
-            order: self.layout.keys
+            order: self.keys
         )
+    }
+
+    /// The one scan of a sequential image: every component, the first with
+    /// the tables in slot 0 and the rest with those in slot 1.
+    func scan() -> JPEG.Header.Scan {
+        .init(
+            band: 0 ..< 64,
+            bits: 0 ..< Int.max,
+            components: self.keys.enumerated().map {
+                let slot: JPEG.Table.Huffman.Key = .init($0.offset == 0 ? 0 : 1)
+                return .init(component: $0.element, dc: slot, ac: slot)
+            }
+        )
+    }
+}
+
+extension JPEG.Data.Spectral {
+    /// The frame header describing this image.
+    func frame() throws(JPEG.Failure) -> JPEG.Header.Frame {
+        try self.layout.frame()
     }
 
     /// Returns tables that can actually code this image.
@@ -200,14 +307,7 @@ extension JPEG.Data.Spectral {
     /// component and slot 1 for the rest, which is what "luminance and
     /// chrominance tables" means in practice.
     func scan() -> JPEG.Header.Scan {
-        .init(
-            band: 0 ..< 64,
-            bits: 0 ..< Int.max,
-            components: self.layout.keys.enumerated().map {
-                let slot: JPEG.Table.Huffman.Key = .init($0.offset == 0 ? 0 : 1)
-                return .init(component: $0.element, dc: slot, ac: slot)
-            }
-        )
+        self.layout.scan()
     }
 
     /// Writes this image as a complete JPEG stream.
@@ -248,44 +348,9 @@ extension JPEG.Data.Spectral {
             )
         let tables: JPEG.Tables = coded.tables
 
-        try stream.format(marker: .start)
-
-        // The image's own metadata first — what a decode put there — then the
-        // caller's extras. A JFIF among them replaces the minimal default and
-        // is written first regardless of where it sits in the collection,
-        // because JFIF requires its segment to open the stream. The default
-        // exists because nothing in the codec needs a JFIF, but enough
-        // consumers assume a JPEG opens with one that omitting it causes
-        // trouble disproportionate to the sixteen bytes it costs.
-        let segments: [JPEG.Metadata] = self.metadata + metadata
-        let first: Int? = segments.firstIndex {
-            if case .jfif = $0 { return true } else { return false }
-        }
-        let jfif: JPEG.JFIF
-        if let index: Int = first, case .jfif(let carried) = segments[index] {
-            jfif = carried
-        } else {
-            jfif = .init()
-        }
-        try stream.format(marker: .application(0), body: jfif.serialized())
-
-        for (index, segment): (Int, JPEG.Metadata) in segments.enumerated()
-            where index != first
-        {
-            let (marker, body): (JPEG.Marker, [UInt8]) = segment.segment
-            try stream.format(marker: marker, body: body)
-        }
-
-        // Quantization tables must precede the frame header that references
-        // them, and Huffman tables the scan that does.
-        for key: JPEG.Table.Quantization.Key in self.quanta.keys.sorted() {
-            guard let table: JPEG.Table.Quantization = self.quanta[key] else {
-                continue
-            }
-            try stream.format(marker: .quantization, body: table.serialized())
-        }
-
-        try stream.format(marker: .frame(self.layout.process), body: frame.serialized())
+        try stream.format(
+            opening: frame, quanta: self.quanta, metadata: self.metadata + metadata
+        )
 
         if case .arithmetic = self.layout.process.coding {
             // No Huffman tables, and no DAC segment either: this library codes
@@ -311,23 +376,10 @@ extension JPEG.Data.Spectral {
             return
         }
 
-        for table: JPEG.Table.Huffman in tables.dc.values.sorted(by: { $0.target < $1.target })
-            + tables.ac.values.sorted(by: { $0.target < $1.target })
-        {
-            try stream.format(marker: .huffman, body: table.serialized())
-        }
-
-        if restartInterval > 0 {
-            try stream.format(
-                marker: .restartInterval,
-                body: [
-                    .init(truncatingIfNeeded: restartInterval >> 8),
-                    .init(truncatingIfNeeded: restartInterval),
-                ]
-            )
-        }
-
-        try stream.format(marker: .scan, body: scan.serialized(process: self.layout.process))
+        try stream.format(
+            scan: scan, process: self.layout.process, tables: tables,
+            restartInterval: restartInterval
+        )
 
         let ecs: [UInt8] = coded.ecs
 
