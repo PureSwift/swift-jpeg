@@ -462,6 +462,126 @@ extension JPEG.BandDecoder {
         }
     }
 
+    /// The coefficients the tiers have read of a file this did not read
+    /// itself, to be written out as this writes a progressive file's.
+    ///
+    /// An arithmetic-coded file is read by the tiers, as is a Huffman-coded
+    /// one whose headers or scans are of a shape this does not follow. What
+    /// they read is the image's coefficients, and for an eight-bit image of
+    /// the usual components and samplings those are what ``Stored`` holds:
+    /// the tiers then made planes of sixteen-bit samples of the whole of
+    /// it, and pixels of those, where this makes a band of bytes at a time.
+    /// It is the same pixels, since it is the same blocks through the same
+    /// transforms.
+    ///
+    /// `nil` for an image this would decline in any file.
+    init?(_ spectral: JPEG.Data.Spectral<JPEG.Common>) {
+        let layout: JPEG.Layout<JPEG.Common> = spectral.layout
+        guard Self.isEnabled, layout.format.precision == 8,
+            layout.width > 0, layout.height > 0
+        else {
+            return nil
+        }
+        switch layout.format {
+        case .y, .ycc:  break
+        default:        return nil
+        }
+
+        let unit: JPEG.Component.Sampling = .init(x: 1, y: 1)
+        let luma: (x: Int, y: Int)
+        switch layout.planes.count {
+        case 1:
+            guard layout.planes[0].sampling == unit else {
+                return nil
+            }
+            luma = (1, 1)
+        case 3:
+            guard layout.planes[1].sampling == unit, layout.planes[2].sampling == unit else {
+                return nil
+            }
+            switch layout.planes[0].sampling {
+            case unit:              luma = (1, 1)
+            case .init(x: 2, y: 1): luma = (2, 1)
+            case .init(x: 2, y: 2): luma = (2, 2)
+            default:                return nil
+            }
+        default:
+            return nil
+        }
+
+        var factors: [UInt16] = []
+        var count: Int = 0
+        for plane: Int in layout.planes.indices {
+            guard let table: JPEG.Table.Quantization = spectral.quanta[layout.planes[plane].selector],
+                spectral.planes[plane].blocks == layout.blocks(plane: plane)
+            else {
+                return nil
+            }
+            factors.append(contentsOf: table.factors)
+            count += spectral.planes[plane].blocks.x * spectral.planes[plane].blocks.y
+        }
+
+        // The levels as they lie in the planes, one plane after another,
+        // and of each block whether it has anything but a DC term, which is
+        // all that is asked of a mask once the scans have been read.
+        var stored: Stored = .init(levels: [], masks: .init(repeating: 0, count: count))
+        stored.levels.reserveCapacity(64 * count)
+        for plane: JPEG.Data.SpectralPlane in spectral.planes {
+            plane.withLevels { (levels: UnsafeBufferPointer<Int16>) in
+                stored.levels.append(contentsOf: levels)
+            }
+        }
+        guard stored.levels.count == 64 * count else {
+            return nil
+        }
+        let marks: JPEG.Kernel.NonzeroMask? = JPEG.Kernel.nonzeroMask
+        stored.levels.withUnsafeBufferPointer { (levels: UnsafeBufferPointer<Int16>) in
+            stored.masks.withUnsafeMutableBufferPointer {
+                (masks: inout UnsafeMutableBufferPointer<UInt64>) in
+                for block: Int in 0 ..< count {
+                    let base: UnsafePointer<Int16> = levels.baseAddress! + 64 * block
+                    if let marks: JPEG.Kernel.NonzeroMask = marks {
+                        masks[block] = marks(base) & ~1
+                    } else {
+                        var any: Int16 = 0
+                        for z: Int in 1 ..< 64 {
+                            any |= base[z]
+                        }
+                        masks[block] = any == 0 ? 0 : 2
+                    }
+                }
+            }
+        }
+
+        self.init(
+            width: layout.width,
+            height: layout.height,
+            metadata: spectral.metadata,
+            components: layout.planes.count,
+            luma: luma,
+            mcus: layout.mcus,
+            ecs: 0 ..< 0,
+            restartInterval: 0,
+            tables: [],
+            factors: factors,
+            stored: stored
+        )
+    }
+
+    /// Writes the pixels of an image made from the tiers' coefficients.
+    func write(
+        as format: JPEG.PixelFormat,
+        into output: UnsafeMutablePointer<UInt8>,
+        stride: Int
+    ) {
+        // No file is read when the coefficients are stored, and nothing
+        // else of this can fail.
+        let none: [UInt8] = [0]
+        none.withUnsafeBufferPointer { (bytes: UnsafeBufferPointer<UInt8>) in
+            try? self.decode(bytes, as: format, into: output, stride: stride)
+        }
+    }
+
     /// Decodes the file this was initialized with, read where it lies.
     func decode(
         _ bytes: UnsafeBufferPointer<UInt8>,
