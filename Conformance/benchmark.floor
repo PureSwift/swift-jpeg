@@ -6,6 +6,11 @@
 # here; the slack is for noise, which on a shared runner is real even for a
 # ratio.
 #
+# The cases from "arith" on are benchmark3.c's, measured against a
+# libjpeg-turbo 3 where one is named to benchmark.sh, and their figures are
+# well under 1: they record where the general tiers stand, so that they do
+# not slip, and are not a claim of parity.
+#
 # Raise a figure when CI has shown the new one more than once. Never lower
 # one to make a run pass: that is the regression the file exists to catch.
 
@@ -17,6 +22,26 @@ x86_64  4:2:0-prog decode 1.00
 x86_64  4:2:0-prog encode 1.00
 x86_64  4:4:4-prog decode 1.00
 x86_64  4:4:4-prog encode 1.00
+x86_64  4:2:2 decode 0.90
+x86_64  4:2:2 encode 0.90
+x86_64  gray decode 1.00
+x86_64  gray encode 1.00
+x86_64  4:2:2-prog decode 1.00
+x86_64  4:2:2-prog encode 1.00
+x86_64  gray-prog decode 1.00
+x86_64  gray-prog encode 1.00
+x86_64  arith decode 0.55
+x86_64  arith encode 0.55
+x86_64  arith-prog decode 0.45
+x86_64  arith-prog encode 0.60
+x86_64  12bit decode 0.65
+x86_64  12bit encode 0.60
+x86_64  12bit-prog decode 0.40
+x86_64  12bit-prog encode 0.40
+x86_64  lossless decode 0.24
+x86_64  lossless encode 0.17
+x86_64  lossless16 decode 0.28
+x86_64  lossless16 encode 0.18
 
 aarch64 4:2:0 decode 0.90
 aarch64 4:2:0 encode 0.90
@@ -26,3 +51,23 @@ aarch64 4:2:0-prog decode 1.00
 aarch64 4:2:0-prog encode 1.00
 aarch64 4:4:4-prog decode 1.00
 aarch64 4:4:4-prog encode 1.00
+aarch64 4:2:2 decode 0.90
+aarch64 4:2:2 encode 0.85
+aarch64 gray decode 1.00
+aarch64 gray encode 1.00
+aarch64 4:2:2-prog decode 1.00
+aarch64 4:2:2-prog encode 1.00
+aarch64 gray-prog decode 1.00
+aarch64 gray-prog encode 1.00
+aarch64 arith decode 0.45
+aarch64 arith encode 0.45
+aarch64 arith-prog decode 0.38
+aarch64 arith-prog encode 0.55
+aarch64 12bit decode 0.60
+aarch64 12bit encode 0.42
+aarch64 12bit-prog decode 0.38
+aarch64 12bit-prog encode 0.42
+aarch64 lossless decode 0.22
+aarch64 lossless encode 0.12
+aarch64 lossless16 decode 0.25
+aarch64 lossless16 encode 0.13
