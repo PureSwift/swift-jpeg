@@ -53,6 +53,9 @@ extension JPEG {
                 JPEG.Kernel.inverseTransformBytes = jpeg_accel_dequantize_idct8_bytes_avx2
                 JPEG.Kernel.upsamplePairsBytes = jpeg_accel_upsample_pairs_bytes_avx2
                 JPEG.Kernel.colorTransformBytes = jpeg_accel_ycc_rows_to_rgb_avx2
+                JPEG.Kernel.forwardColorTransformBytes = jpeg_accel_rgb_rows_to_ycc_avx2
+                JPEG.Kernel.boxPairsBytes = jpeg_accel_box_pairs_bytes_avx2
+                JPEG.Kernel.forwardTransformQuantizeBytes = jpeg_accel_fdct8_quantize_bytes_avx2
                 JPEG.Kernel.description = "avx2"
             } else if jpeg_accel_neon_available() != 0 {
                 JPEG.Kernel.inverseTransform = jpeg_accel_idct8_neon
