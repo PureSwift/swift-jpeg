@@ -29,8 +29,8 @@ extension JPEG.BandDecoder {
         let first: Int
         /// How many blocks a row of it holds.
         let pitch: Int
-        /// How many blocks of it one MCU holds, across and down alike.
-        let sampling: Int
+        /// How many blocks of it one MCU holds, across and down.
+        let sampling: (x: Int, y: Int)
         /// The blocks a scan of this plane alone covers, which may be fewer
         /// than the plane holds: see `Layout.blocks(plane:scan:)`.
         let alone: (x: Int, y: Int)
@@ -332,11 +332,11 @@ extension JPEG.BandDecoder {
             }
             for index: Int in 0 ..< extents.count {
                 let extent: Extent = extents[index]
-                for v: Int in 0 ..< extent.sampling {
-                    for h: Int in 0 ..< extent.sampling {
+                for v: Int in 0 ..< extent.sampling.y {
+                    for h: Int in 0 ..< extent.sampling.x {
                         let at: Int = extent.first
-                            + (y * extent.sampling + v) * extent.pitch
-                            + x * extent.sampling + h
+                            + (y * extent.sampling.y + v) * extent.pitch
+                            + x * extent.sampling.x + h
                         let ok: Bool
                         switch index {
                         case 0:
