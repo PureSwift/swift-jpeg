@@ -74,7 +74,7 @@ extension AccelerateTests {
 
     @Test(
         "bands decode progressive files to the tiers' pixels",
-        arguments: [false, true], [JPEG.Subsampling.s444, .s420, .gray]
+        arguments: [false, true], [JPEG.Subsampling.s444, .s422, .s420, .gray]
     )
     func bandsProgressive(_ accelerated: Bool, _ subsampling: JPEG.Subsampling) throws {
         if accelerated {
@@ -122,7 +122,7 @@ extension AccelerateTests {
     /// component in a scan of its own, more bits held back and so more
     /// refinements, bands cut in other places, and refinements over part
     /// of a band.
-    @Test("bands follow any script", arguments: [JPEG.Subsampling.s444, .s420], [0, 5])
+    @Test("bands follow any script", arguments: [JPEG.Subsampling.s444, .s422, .s420], [0, 5])
     func bandsFollowScripts(_ subsampling: JPEG.Subsampling, _ restartInterval: Int) throws {
         let (width, height): (Int, Int) = (93, 75)
         let baseline: [UInt8] = try JPEG.encode(
@@ -237,7 +237,7 @@ extension AccelerateTests {
     /// carries on where the definition stops, or stops elsewhere.
     @Test(
         "bands leave a damaged progressive file as the tiers leave it",
-        arguments: [JPEG.Subsampling.s444, .s420, .gray], [0, 4]
+        arguments: [JPEG.Subsampling.s444, .s422, .s420, .gray], [0, 4]
     )
     func bandsOnProgressiveDamage(
         _ subsampling: JPEG.Subsampling,
@@ -379,7 +379,7 @@ extension AccelerateTests {
     }
 
     /// A progressive file read where it lies, as a C caller hands one over.
-    @Test("bands read a progressive file in place", arguments: [JPEG.Subsampling.s444, .s420])
+    @Test("bands read a progressive file in place", arguments: [JPEG.Subsampling.s444, .s422, .s420])
     func bandsReadProgressiveInPlace(_ subsampling: JPEG.Subsampling) throws {
         let (width, height): (Int, Int) = (61, 45)
         let bytes: [UInt8] = try Self.progressive(
