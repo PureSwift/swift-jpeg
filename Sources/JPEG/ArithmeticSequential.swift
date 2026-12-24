@@ -100,6 +100,13 @@ extension JPEG.Data.Spectral {
         let total: Int = units.x * units.y
         let kind: JPEG.Header.Scan.Kind = scan.kind(process: self.layout.process)
 
+        // The conditioning of each component's tables, found once for the
+        // scan. It was found for every block, in two dictionaries.
+        var conditions: [(dc: JPEG.Arithmetic.Conditioning, ac: JPEG.Arithmetic.Conditioning)] = []
+        for component: JPEG.ScanComponent in scan.components {
+            conditions.append((conditioning.dc(component.dc), conditioning.ac(component.ac)))
+        }
+
         var decoded: Int = 0
         for interval: [UInt8] in try JPEG.Bitstream.intervals(
             of: ecs, restartInterval: restartInterval
@@ -140,7 +147,8 @@ extension JPEG.Data.Spectral {
                                 kind: kind,
                                 band: scan.band,
                                 approximation: scan.approximation,
-                                conditioning: conditioning,
+                                dcConditioning: conditions[index].dc,
+                            acConditioning: conditions[index].ac,
                                 coder: &coder,
                                 statistics: &statistics,
                                 slot: plane
@@ -175,13 +183,12 @@ extension JPEG.Data.Spectral {
         kind: JPEG.Header.Scan.Kind,
         band: Range<Int>,
         approximation: Int,
-        conditioning: JPEG.Arithmetic.Conditioners,
+        dcConditioning: JPEG.Arithmetic.Conditioning,
+        acConditioning: JPEG.Arithmetic.Conditioning,
         coder: inout JPEG.Arithmetic.Decoder,
         statistics: inout JPEG.Arithmetic.Statistics,
         slot: Int
     ) throws(JPEG.Failure) {
-        let dcConditioning: JPEG.Arithmetic.Conditioning = conditioning.dc(component.dc)
-        let acConditioning: JPEG.Arithmetic.Conditioning = conditioning.ac(component.ac)
 
         // Which coefficients the scan carries, and how far each value in it
         // is shifted down.
