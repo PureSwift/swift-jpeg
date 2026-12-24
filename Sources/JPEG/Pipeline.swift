@@ -938,10 +938,11 @@ extension JPEG.BandEncoder {
                 )
             }
         } else {
-            for k: Int in 0 ..< pairs {
-                out[k] = .init(
-                    truncatingIfNeeded: (Int32(above[2 * k]) + Int32(above[2 * k + 1]) + 1) >> 1
-                )
+            // One row and not two: the kernel given the row twice. Its
+            // mean of four, (2a + 2b + 2) >> 2, is the mean of two rounded
+            // half up, (a + b + 1) >> 1, exactly.
+            if pairs > 0 {
+                kernel(above, above, pairs, out)
             }
             if width & 1 == 1 {
                 out[pairs] = above[width - 1]
