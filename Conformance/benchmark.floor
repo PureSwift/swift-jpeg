@@ -15,6 +15,6 @@ x86_64  4:4:4 decode 0.90
 x86_64  4:4:4 encode 0.90
 
 aarch64 4:2:0 decode 0.90
-aarch64 4:2:0 encode 0.78
+aarch64 4:2:0 encode 0.90
 aarch64 4:4:4 decode 0.90
-aarch64 4:4:4 encode 0.78
+aarch64 4:4:4 encode 0.90
