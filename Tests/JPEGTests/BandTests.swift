@@ -695,8 +695,7 @@ extension AccelerateTests {
         for kind: JPEG.Table.Quantization.Standard in [.luminance, .chrominance] {
             let table: JPEG.Table.Quantization =
                 .standard(kind, quality: quality, target: 0, baseline: true)
-            let reciprocal: (multipliers: [UInt32], addends: [UInt32]) =
-                try #require(table.reciprocal(precision: 8)?.narrowed)
+            let reciprocal: [UInt16] = try #require(table.reciprocal(precision: 8)?.halved)
 
             for round: Int in 0 ..< 3000 {
                 for stride: Int in [8, 11, 40] {
@@ -713,14 +712,12 @@ extension AccelerateTests {
                     var actual: [Int16] = expected
                     expected.withUnsafeMutableBufferPointer {
                         portable.2(
-                            samples, stride, reciprocal.multipliers, reciprocal.addends,
-                            $0.baseAddress! + 1
+                            samples, stride, reciprocal, $0.baseAddress! + 1
                         )
                     }
                     actual.withUnsafeMutableBufferPointer {
                         installed.2(
-                            samples, stride, reciprocal.multipliers, reciprocal.addends,
-                            $0.baseAddress! + 1
+                            samples, stride, reciprocal, $0.baseAddress! + 1
                         )
                     }
                     if actual != expected {
