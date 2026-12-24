@@ -23,6 +23,8 @@ extension JPEG.Arithmetic {
         /// finishes, because the coder can consume more bits than were actually
         /// written.
         private var exhausted: Bool
+        /// The estimation machine, a state to a word. See `packed`.
+        private let states: UnsafePointer<UInt32>
 
         public init(_ bytes: [UInt8]) {
             self.bytes = bytes
@@ -31,6 +33,7 @@ extension JPEG.Arithmetic {
             self.c = 0
             self.ct = -16
             self.exhausted = false
+            self.states = JPEG.Arithmetic.packed
         }
 
         /// Reads the next byte, unstuffing and stopping at a marker.
@@ -90,18 +93,19 @@ extension JPEG.Arithmetic {
             let sense: UInt8 = context & 0x80
             let more: Int = .init(sense >> 7)
             let less: Int = more ^ 1
-            let state: State = JPEG.Arithmetic.states[.init(context & 0x7F)]
+            let state: UInt32 = self.states[.init(context & 0x7F)]
+            let qe: Int32 = .init(truncatingIfNeeded: state & 0xFFFF)
 
-            /// The state to store after coding the less probable symbol, whose
-            /// sense flips when the estimator decides the two have swapped.
+            // What the context becomes after each kind of symbol. The less
+            // probable one's successor carries the exchange in its high bit.
             var afterLess: UInt8 {
-                (sense ^ (state.exchange ? 0x80 : 0)) | .init(truncatingIfNeeded: state.lps)
+                sense ^ .init(truncatingIfNeeded: state &>> 24)
             }
             var afterMore: UInt8 {
-                sense | .init(truncatingIfNeeded: state.mps)
+                sense | .init(truncatingIfNeeded: state &>> 16)
             }
 
-            var temp: Int32 = self.a &- state.qe
+            var temp: Int32 = self.a &- qe
             self.a = temp
             temp &<<= Int32(truncatingIfNeeded: self.ct)
 
@@ -112,14 +116,14 @@ extension JPEG.Arithmetic {
                 // past the estimate, in which case the roles have exchanged.
                 // The comparison uses the reduced width, so it must happen
                 // before the width is replaced.
-                let exchanged: Bool = self.a < state.qe
-                self.a = state.qe
+                let exchanged: Bool = self.a < qe
+                self.a = qe
                 context = exchanged ? afterMore : afterLess
                 return exchanged ? more : less
             }
 
             if self.a < 0x8000 {
-                let exchanged: Bool = self.a < state.qe
+                let exchanged: Bool = self.a < qe
                 context = exchanged ? afterLess : afterMore
                 return exchanged ? less : more
             }
@@ -151,6 +155,8 @@ extension JPEG.Arithmetic {
         private var stacked: Int
         /// Pending zero bytes.
         private var zeros: Int
+        /// The estimation machine, a state to a word. See `packed`.
+        private let states: UnsafePointer<UInt32>
 
         public init() {
             self.bytes = []
@@ -160,6 +166,7 @@ extension JPEG.Arithmetic {
             self.buffer = -1
             self.stacked = 0
             self.zeros = 0
+            self.states = JPEG.Arithmetic.packed
         }
 
         private mutating func emit(_ value: UInt8) {
@@ -210,31 +217,31 @@ extension JPEG.Arithmetic {
         /// Encodes one binary decision in the given context.
         public mutating func encode(_ context: inout Context, _ value: Int) {
             let sense: UInt8 = context & 0x80
-            let state: State = JPEG.Arithmetic.states[.init(context & 0x7F)]
+            let state: UInt32 = self.states[.init(context & 0x7F)]
+            let qe: Int32 = .init(truncatingIfNeeded: state & 0xFFFF)
 
-            self.a &-= state.qe
+            self.a &-= qe
 
             if value != .init(sense >> 7) {
                 // The less probable symbol. The interval exchange below affects
                 // only the arithmetic; the state always advances along the LPS
                 // path, because the encoder knows what it just wrote.
-                if self.a >= state.qe {
+                if self.a >= qe {
                     self.c &+= self.a
-                    self.a = state.qe
+                    self.a = qe
                 }
-                context = sense ^ (state.exchange ? 0x80 : 0)
-                    | .init(truncatingIfNeeded: state.lps)
+                context = sense ^ .init(truncatingIfNeeded: state &>> 24)
             } else {
                 if self.a >= 0x8000 {
                     // Still a usable interval, so nothing to renormalize and
                     // nothing to re-estimate.
                     return
                 }
-                if self.a < state.qe {
+                if self.a < qe {
                     self.c &+= self.a
-                    self.a = state.qe
+                    self.a = qe
                 }
-                context = sense | .init(truncatingIfNeeded: state.mps)
+                context = sense | .init(truncatingIfNeeded: state &>> 16)
             }
 
             repeat {
