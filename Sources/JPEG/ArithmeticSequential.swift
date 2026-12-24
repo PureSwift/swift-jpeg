@@ -62,6 +62,7 @@ extension JPEG.Data.Spectral {
             ? self.layout.mcus
             : self.layout.blocks(plane: planes[0], scan: scan)
         let total: Int = units.x * units.y
+        let kind: JPEG.Header.Scan.Kind = scan.kind(process: self.layout.process)
 
         var decoded: Int = 0
         for interval: [UInt8] in try JPEG.Bitstream.intervals(
@@ -100,6 +101,9 @@ extension JPEG.Data.Spectral {
                                 arithmetic: block,
                                 plane: plane,
                                 component: component,
+                                kind: kind,
+                                band: scan.band,
+                                approximation: scan.approximation,
                                 conditioning: conditioning,
                                 coder: &coder,
                                 statistics: &statistics,
@@ -119,10 +123,22 @@ extension JPEG.Data.Spectral {
         }
     }
 
+    /// Decodes what one scan holds of one block.
+    ///
+    /// A sequential scan holds all of it: the DC difference and then the
+    /// AC coefficients. A scan of a progressive frame holds one of four
+    /// things, T.81 G.1.3: the DC term less its low bits, coded as the
+    /// sequential one is; one more bit of the DC term; a band of the AC
+    /// coefficients less their low bits, coded as the sequential ones are
+    /// but for where the band starts and ends; or one more bit of each
+    /// coefficient of a band.
     private mutating func decode(
         arithmetic block: (x: Int, y: Int),
         plane: Int,
         component: JPEG.ScanComponent,
+        kind: JPEG.Header.Scan.Kind,
+        band: Range<Int>,
+        approximation: Int,
         conditioning: JPEG.Arithmetic.Conditioners,
         coder: inout JPEG.Arithmetic.Decoder,
         statistics: inout JPEG.Arithmetic.Statistics,
@@ -131,6 +147,40 @@ extension JPEG.Data.Spectral {
         let dcConditioning: JPEG.Arithmetic.Conditioning = conditioning.dc(component.dc)
         let acConditioning: JPEG.Arithmetic.Conditioning = conditioning.ac(component.ac)
 
+        // Which coefficients the scan carries, and how far each value in it
+        // is shifted down.
+        let first: Int
+        let last: Int
+        let shift: Int
+        switch kind {
+        case .sequential:
+            (first, last, shift) = (0, 63, 0)
+
+        case .dc(refining: true):
+            // One bit, with no context: each is as likely as the other.
+            if coder.decode(&statistics.fixed) != 0 {
+                let held: Int = .init(self.planes[plane][x: block.x, y: block.y, z: 0])
+                self.planes[plane][x: block.x, y: block.y, z: 0] =
+                    .init(truncatingIfNeeded: held | 1 << approximation)
+            }
+            return
+
+        case .dc(refining: false):
+            (first, last, shift) = (0, 0, approximation)
+
+        case .ac(refining: true):
+            try self.decode(
+                arithmeticRefining: block, plane: plane, component: component,
+                band: band, approximation: approximation, coder: &coder,
+                statistics: &statistics
+            )
+            return
+
+        case .ac(refining: false):
+            (first, last, shift) = (band.lowerBound, band.upperBound - 1, approximation)
+        }
+
+        if first == 0 {
         // -- the DC difference, per T.81 F.1.4.1 -----------------------------
         var dc: [JPEG.Arithmetic.Context] = statistics.dc[component.dc] ?? .init(
             repeating: 0, count: 64
@@ -190,7 +240,11 @@ extension JPEG.Data.Spectral {
         statistics.dc[component.dc] = dc
 
         self.planes[plane][x: block.x, y: block.y, z: 0] =
-            .init(truncatingIfNeeded: statistics.predictors[slot])
+            .init(truncatingIfNeeded: Int(statistics.predictors[slot]) << shift)
+        }
+        guard last > 0 else {
+            return
+        }
 
         // -- the AC coefficients, per T.81 F.1.4.2 ---------------------------
         var ac: [JPEG.Arithmetic.Context] = statistics.ac[component.ac] ?? .init(
@@ -200,8 +254,8 @@ extension JPEG.Data.Spectral {
             statistics.ac[component.ac] = ac
         }
 
-        var k: Int = 1
-        while k < 64 {
+        var k: Int = Swift.max(first, 1)
+        while k <= last {
             var index: Int = 3 * (k - 1)
             if coder.decode(&ac[index]) != 0 {
                 // End of block: everything above this is zero.
@@ -210,7 +264,7 @@ extension JPEG.Data.Spectral {
             while coder.decode(&ac[index + 1]) == 0 {
                 index += 3
                 k += 1
-                guard k < 64 else {
+                guard k <= last else {
                     throw .decoding(.invalidEntropyCodedSymbol)
                 }
             }
@@ -248,7 +302,71 @@ extension JPEG.Data.Spectral {
             value += 1
 
             self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]] =
-                .init(truncatingIfNeeded: sign != 0 ? -value : value)
+                .init(truncatingIfNeeded: (sign != 0 ? -value : value) << shift)
+            k += 1
+        }
+    }
+
+    /// Decodes one more bit of each coefficient of a band, T.81 G.1.3.3.
+    ///
+    /// A coefficient the scans before this left at zero either stays there
+    /// or becomes the bit, one way or the other. One they did not is asked
+    /// whether it has the bit as well. The end of the block is asked about
+    /// only past the last coefficient already there, since before that the
+    /// block cannot have ended.
+    private mutating func decode(
+        arithmeticRefining block: (x: Int, y: Int),
+        plane: Int,
+        component: JPEG.ScanComponent,
+        band: Range<Int>,
+        approximation: Int,
+        coder: inout JPEG.Arithmetic.Decoder,
+        statistics: inout JPEG.Arithmetic.Statistics
+    ) throws(JPEG.Failure) {
+        var ac: [JPEG.Arithmetic.Context] = statistics.ac[component.ac] ?? .init(
+            repeating: 0, count: 256
+        )
+        defer {
+            statistics.ac[component.ac] = ac
+        }
+
+        let bit: Int = 1 << approximation
+        let last: Int = band.upperBound - 1
+        var settled: Int = last
+        while settled > 0,
+            self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[settled]] == 0
+        {
+            settled -= 1
+        }
+
+        var k: Int = band.lowerBound
+        while k <= last {
+            var index: Int = 3 * (k - 1)
+            if k > settled, coder.decode(&ac[index]) != 0 {
+                return
+            }
+            while true {
+                let held: Int = .init(
+                    self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]]
+                )
+                if held != 0 {
+                    if coder.decode(&ac[index + 2]) != 0 {
+                        self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]] =
+                            .init(truncatingIfNeeded: held < 0 ? held - bit : held + bit)
+                    }
+                    break
+                }
+                if coder.decode(&ac[index + 1]) != 0 {
+                    self.planes[plane][x: block.x, y: block.y, z: JPEG.zigzag[k]] =
+                        .init(truncatingIfNeeded: coder.decode(&statistics.fixed) != 0 ? -bit : bit)
+                    break
+                }
+                index += 3
+                k += 1
+                guard k <= last else {
+                    throw .decoding(.invalidEntropyCodedSymbol)
+                }
+            }
             k += 1
         }
     }
